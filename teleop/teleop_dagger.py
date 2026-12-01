@@ -100,6 +100,9 @@ def run(args):
     cfg["policy"].update(url=args.url, action_space="joint")
     period = 1 / args.hz
     limits = np.asarray(cfg["policy"]["gripper_command_limits"])
+    stream_by_key = {value:key for key,value in cfg["policy"]["image_keys"].items()}
+    left_stream = stream_by_key["observation/images/left_wrist"]
+    right_stream = stream_by_key["observation/images/right_wrist"]
     arb = ActionArbiter()
     with ExitStack() as stack:
         if args.execute:
@@ -175,7 +178,7 @@ def run(args):
                 time.sleep(period)
                 continue
             armed = True
-            state, _ = ctrl.snapshot()
+            state, poses = ctrl.snapshot()
             frames = cam.snapshot()
             ns = time.monotonic_ns()
             meta = scanner.frame(ns) if scanner else {"scan_success":False,"scan_trigger":False,"barcode":None}
@@ -201,7 +204,7 @@ def run(args):
             if human:
                 if not active and args.execute:
                     recorder = shared_writer or new_writer()
-                    active = recorder.create_episode()
+                    active = recorder.create_episode(start_ns=ns)
                     if not active:
                         raise RuntimeError("Unable to open correction episode")
                 row = arb.correction(xr,state["q14"],ctrl.kin,limits,edge)
@@ -226,7 +229,11 @@ def run(args):
                        images["observation/images/left_wrist"],images["observation/images/right_wrist"])
                 recorder.add_item({k:im[:,:,::-1].copy() for k,im in zip(CAMERAS,rgb)},
                                   states=parts(feedback),actions=parts(row),unitree=meta,
-                                  timestamps={"monotonic_ns":ns,"episode_s":recorder.get_episode_elapsed_s(ns)},
+                                  timestamps={"monotonic_ns":ns,"episode_s":recorder.get_episode_elapsed_s(ns),
+                                              "state_received_ns":round(state["received_monotonic_s"]*1e9)},
+                                  quality={"cameras": {
+                                      src: {"received_monotonic_ns":round(frames[key]["received_monotonic_s"]*1e9)}
+                                      for src,key in zip(CAMERAS, ("head","head",left_stream,right_stream))}},
                                   operator={"action_source":"human","left_clutch":held[0],"right_clutch":held[1]})
             time.sleep(max(0,period-(time.monotonic()-tick)))
 

@@ -102,7 +102,7 @@ class EpisodeWriter():
             self.info.update(deepcopy(extra_info))
 
  
-    def create_episode(self, episode_id: int = None):
+    def create_episode(self, episode_id: int = None, *, start_ns=None):
         """
         Create a new episode.
         Args:
@@ -147,7 +147,7 @@ class EpisodeWriter():
             f.write('"text": ' + json.dumps(self.text, ensure_ascii=False, indent=4) + ',\n')
             f.write('"data": [\n')
         self.first_item = True   # Flag to handle commas in JSON array
-        self.episode_start_monotonic_ns = time.monotonic_ns()
+        self.episode_start_monotonic_ns = time.monotonic_ns() if start_ns is None else start_ns
         if self.scanner:
             self.scan_summary = None
             self.scanner.begin(self.episode_start_monotonic_ns)

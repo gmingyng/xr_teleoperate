@@ -40,6 +40,15 @@ def convert(raw, output):
             seen = flag
             frame = {"observation.state": np.r_[np.float32(flag), vector(row, "states")],
                      "action": vector(row, "actions"), "task": doc["text"]["goal"]}
+            ts = row.get("timestamps") or {}
+            quality = (row.get("quality") or {}).get("cameras", {})
+            timing = {"sample_monotonic_ns": ts.get("monotonic_ns"),
+                      "state_received_ns": ts.get("state_received_ns"), "robot_tick": ts.get("robot_tick")}
+            for src, name in mapping.items():
+                timing["received_ns."+name] = quality.get(src, {}).get("received_monotonic_ns")
+            for key, value in timing.items():
+                frame[key] = np.array([-1 if value is None else value], dtype=np.int64)
+            frame["episode_s"] = np.array([ts.get("episode_s") if ts.get("episode_s") is not None else -1.0], dtype=np.float64)
             for src, name in mapping.items():
                 image = cv2.imread(str(path.parent / row["colors"][src]))
                 if image is None:
@@ -48,6 +57,8 @@ def convert(raw, output):
             if dataset is None:
                 features = {"observation.state": {"dtype": "float32", "shape": (17,), "names": ["scan_success", *motors]},
                             "action": {"dtype": "float32", "shape": (16,), "names": motors}}
+                for key in (*timing, "episode_s"):
+                    features[key] = {"dtype":str(frame[key].dtype),"shape":(1,),"names":None}
                 for key in frame:
                     if key.startswith("observation.images."):
                         features[key] = {"dtype": "video", "shape": frame[key].shape, "names": ["height","width","channel"]}

@@ -67,12 +67,12 @@ class V3Writer:
             raise RuntimeError("LeRobot writer exited; inspect stderr") from self.failed
         return self.start is None
 
-    def create_episode(self, episode_id=None):
+    def create_episode(self, episode_id=None, *, start_ns=None):
         if episode_id is not None:
             raise ValueError("v3 assigns consecutive episode indices")
         if not self.is_ready():
             return False
-        self.start=time.monotonic_ns()
+        self.start=time.monotonic_ns() if start_ns is None else start_ns
         self.dropped=False
         if self.scanner:
             self.scanner.begin(self.start)
@@ -81,7 +81,7 @@ class V3Writer:
     def get_episode_elapsed_s(self, ns):
         return (ns-self.start)/1e9
 
-    def add_item(self, colors, states, actions, timestamps, operator, unitree=None, **unused):
+    def add_item(self, colors, states, actions, timestamps, operator, unitree=None, quality=None, **unused):
         self.is_ready()
         if self.start is None or self.dropped:
             return
@@ -100,8 +100,15 @@ class V3Writer:
                "task":self.goal,"episode_s":np.array([timestamps["episode_s"]],np.float64),
                "scan_trigger":np.array([scan.get("scan_trigger",False)],np.uint8),
                "barcode_ascii":np.frombuffer(barcode.ljust(14,b"\0"),np.uint8).copy(),
-               "clutch":np.array([operator.get(k,False) for k in ("left_clutch","right_clutch")],np.uint8)}
+               "clutch":np.array([operator.get(side+"_clutch", operator.get(side+"_grip_pressed", False)) for side in ("left","right")],np.uint8)}
+        cameras = (quality or {}).get("cameras", {})
+        frame["sample_monotonic_ns"] = np.array([ns], dtype=np.int64)
+        frame["state_received_ns"] = np.array([timestamps.get("state_received_ns", -1)], dtype=np.int64)
+        tick = timestamps.get("robot_tick")
+        frame["robot_tick"] = np.array([-1 if tick is None else tick], dtype=np.int64)
         for src,name in self.mapping.items():
+            received = cameras.get(src, {}).get("received_monotonic_ns")
+            frame["received_ns."+name] = np.array([-1 if received is None else received], dtype=np.int64)
             frame["observation.images."+name]=np.ascontiguousarray(colors[src][:,:,::-1])
         self.queue.put(("frame",frame))
 
@@ -158,13 +165,19 @@ def worker(root,fps):
             if ds is None:
                 features={"observation.state":{"dtype":"float32","shape":(17,),"names":["scan_success",*motors]},
                           "action":{"dtype":"float32","shape":(16,),"names":motors}}
-                for k in ("episode_s","scan_trigger","barcode_ascii","clutch"):
+                for k in frame:
+                    if k in features or k == "task" or k.startswith("observation.images."):
+                        continue
                     features[k]={"dtype":str(frame[k].dtype),"shape":frame[k].shape,"names":None}
                 for k in frame:
                     if k.startswith("observation.images."):
                         features[k]={"dtype":"video","shape":frame[k].shape,"names":["height","width","channel"]}
                 staging = TemporaryDirectory(prefix="."+root.name+"-", dir=root.parent)
                 ds=LeRobotDataset.create(root.name,root=Path(staging.name)/root.name,fps=fps,features=features,robot_type="Unitree_G1_Dex1")
+            # Existing recordings retain their original feature schema when appended.
+            for key in list(frame):
+                if (key in ("sample_monotonic_ns","state_received_ns","robot_tick") or key.startswith("received_ns.")) and key not in ds.features:
+                    del frame[key]
             ds.add_frame(frame)
             count+=1
         elif command=="save" and count:
