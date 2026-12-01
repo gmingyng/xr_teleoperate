@@ -22,6 +22,13 @@ class WeightedMovingFilter:
         
         return temp_filtered_data
 
+    def reset_channels(self, channels, values):
+        self._data_queue = [sample.copy() for sample in self._data_queue]
+        for sample in self._data_queue:
+            sample[channels] = values
+        self._filtered_data = self._filtered_data.copy()
+        self._filtered_data[channels] = values
+
     def add_data(self, new_data):
         assert len(new_data) == self._data_size
 

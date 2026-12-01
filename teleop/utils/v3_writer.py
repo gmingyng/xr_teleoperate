@@ -6,7 +6,7 @@ import pickle
 from queue import SimpleQueue
 import subprocess
 import sys
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 import time
 
 import numpy as np
@@ -40,7 +40,9 @@ class V3Writer:
             self.lock.close()
             raise
         self.queue = SimpleQueue()
-        self.slots = BoundedSemaphore(32)
+        self.slots = BoundedSemaphore(256)
+        self.save_lock = Lock()
+        self.pending_saves = 0
         self.start = None
         self.failed = None
         self.dropped = False
@@ -55,6 +57,11 @@ class V3Writer:
                 self.proc.stdin.flush()
                 if cmd=="frame":
                     self.slots.release()
+                elif cmd=="save":
+                    if self.proc.stdout.readline() != b"SAVE_DONE\n":
+                        raise RuntimeError("LeRobot worker did not acknowledge the save")
+                    with self.save_lock:
+                        self.pending_saves -= 1
                 if cmd=="close":
                     break
         except Exception as exc:
@@ -62,10 +69,18 @@ class V3Writer:
         finally:
             self.proc.stdin.close()
 
-    def is_ready(self):
+    def _check_worker(self):
         if self.failed or self.proc.poll() is not None:
             raise RuntimeError("LeRobot writer exited; inspect stderr") from self.failed
+
+    def is_ready(self):
+        self._check_worker()
         return self.start is None
+
+    def is_saving(self):
+        self._check_worker()
+        with self.save_lock:
+            return self.pending_saves > 0
 
     def create_episode(self, episode_id=None, *, start_ns=None):
         if episode_id is not None:
@@ -117,6 +132,9 @@ class V3Writer:
             return False
         summary=self.scanner.finish() if self.scanner else None
         if not self.dropped:
+            if command == "save":
+                with self.save_lock:
+                    self.pending_saves += 1
             self.queue.put((command,summary))
         self.start=None
         return True
@@ -152,9 +170,10 @@ def worker(root,fps):
         if info["codebase_version"]!="v3.0" or info["fps"]!=fps or "barcode_ascii" not in info["features"]:
             raise ValueError("Output is not a compatible G1-D v3 recording")
         ds=LeRobotDataset(root.name,root=root,video_backend="pyav")
-    # Reserve stdout for the startup handshake; library output after it goes to stderr.
-    print("READY",flush=True)
-    sys.stdout=sys.stderr
+    # Keep protocol messages separate from the dataset library's output.
+    replies = sys.stdout
+    sys.stdout = sys.stderr
+    print("READY", file=replies, flush=True)
     count=0
     while True:
         try:
@@ -196,6 +215,8 @@ def worker(root,fps):
         elif command in ("discard","close") and count:
             ds.clear_episode_buffer(delete_images=True)
             count=0
+        if command == "save":
+            print("SAVE_DONE", file=replies, flush=True)
         if command=="close":
             if ds is not None:
                 ds.finalize()

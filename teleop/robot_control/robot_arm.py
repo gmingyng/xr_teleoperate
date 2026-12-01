@@ -404,7 +404,7 @@ class G1_29_Arm_Internal_Dex1_Controller:
 
     def __init__(self, *, gripper_target=None, on_command=None, dual_gripper_data_lock=None,
                  dual_gripper_state_out=None, dual_gripper_action_out=None, simulation_mode=False,
-                 output_enabled_in=None):
+                 output_enabled_in=None, gripper_kp=3.5, gripper_step_rad=GRIPPER_STEP_RAD):
         logger_mp.info("Initialize G1_29_Arm_Internal_Dex1_Controller...")
 
         self.gripper_target = gripper_target
@@ -433,7 +433,8 @@ class G1_29_Arm_Internal_Dex1_Controller:
         self.kd_low = 3.0
         self.kp_wrist = 40.0
         self.kd_wrist = 1.5
-        self.gripper_kp = 5.0
+        self.gripper_kp = gripper_kp
+        self.gripper_step_rad = gripper_step_rad
         self.gripper_kd = 0.05
 
         from teleop.utils.weighted_moving_filter import WeightedMovingFilter
@@ -538,12 +539,14 @@ class G1_29_Arm_Internal_Dex1_Controller:
                 self.gripper_q_target = self.gripper_target(gripper_state, self.gripper_q_target)
             else:
                 self.gripper_q_target = gripper_state
-            step = self.GRIPPER_STEP_RAD
-            gripper_q_cmd = np.clip(self.gripper_q_target, gripper_state - step, gripper_state + step)
+            min_gripper_q = gripper_state - self.gripper_step_rad
+            max_gripper_q = gripper_state + self.gripper_step_rad
+            gripper_q_cmd = np.clip(self.gripper_q_target, min_gripper_q, max_gripper_q)
 
             if self.smooth_filter:
                 self.smooth_filter.add_data(gripper_q_cmd)
-                gripper_q_cmd = self.smooth_filter.filtered_data
+                # Filter history can contain targets outside the current feedback-based limits.
+                gripper_q_cmd = np.clip(self.smooth_filter.filtered_data, min_gripper_q, max_gripper_q)
 
             for idx, id in enumerate(G1_29_Arm_Waist_Yaw_JointIndex):
                 self.msg.motor_cmd[id].q = cliped_q_target[idx]
