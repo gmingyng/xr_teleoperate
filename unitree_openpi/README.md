@@ -109,4 +109,4 @@ PYTHONPATH=src python -m hardware.camera_web \
 
 输出在原任务目录名后加 `_lerobot_v3`。B+Y 提交或开启普通示范，录制中 A+X 丢弃。DAgger 每次松开全部 Grip 提交一个人工纠错段。退出后等待写入进程结束再拷贝或训练。控制终端使用 tv，写入进程默认使用 ~/miniconda3/envs/unitree_lerobot/bin/python，可通过 LEROBOT_PYTHON 指定解释器。队列满会提示并丢弃当前不完整段。
 
-磁盘 state 为 [scan_success, L7, R7, Lgrip, Rgrip]，action 为 16 维绝对电机目标。每帧另存 episode_s、scan_trigger、barcode_ascii（零填充 ASCII）和左右 clutch。
+未启用 `--barcode-scanner` 时磁盘 state 为 16 维 `[L7, R7, Lgrip, Rgrip]`，启用 `--barcode-scanner` 时为 17 维 `[scan_success, L7, R7, Lgrip, Rgrip]`；action 为 16 维绝对电机目标。每帧另存 episode_s、scan_trigger、barcode_ascii（零填充 ASCII）和左右 clutch。

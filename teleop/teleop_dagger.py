@@ -131,7 +131,8 @@ def run(args):
         if args.record_format == "lerobot_v3" and args.execute:
             from teleop.utils.v3_writer import V3Writer
             shared_writer = V3Writer(str(args.task_dir)+"_lerobot_v3", task_goal=args.prompt,
-                                     frequency=args.hz, extra_info={"camera_mapping": CAMERAS})
+                                     frequency=args.hz, extra_info={"camera_mapping": CAMERAS},
+                                     include_scan=bool(scanner))
             stack.callback(shared_writer.close)
 
         def finish_segment(writer):

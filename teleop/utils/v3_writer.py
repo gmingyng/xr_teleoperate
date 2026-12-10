@@ -13,8 +13,9 @@ import numpy as np
 
 
 class V3Writer:
-    def __init__(self, task_dir, task_goal, frequency, extra_info, *, scanner=None, **unused):
+    def __init__(self, task_dir, task_goal, frequency, extra_info, *, scanner=None, include_scan=None, **unused):
         self.scanner = scanner
+        self.include_scan = (scanner is not None) if include_scan is None else bool(include_scan)
         self.goal = task_goal
         self.mapping = extra_info["camera_mapping"]
         if set(self.mapping.values()) != {"cam_left_high","cam_right_high","cam_left_wrist","cam_right_wrist"}:
@@ -29,7 +30,7 @@ class V3Writer:
         env = dict(os.environ, PYTHONPATH=f"{repo}:{repo}/lerobot/src",
                    HF_HUB_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
         python = os.environ.get("LEROBOT_PYTHON", str(Path.home()/"miniconda3/envs/unitree_lerobot/bin/python"))
-        self.proc = subprocess.Popen([python,__file__,str(root),str(int(frequency))], env=env,
+        self.proc = subprocess.Popen([python,__file__,str(root),str(int(frequency)),str(int(self.include_scan))], env=env,
                                      stdin=subprocess.PIPE,stdout=subprocess.PIPE)
         try:
             if self.proc.stdout.readline() != b"READY\n":
@@ -110,8 +111,9 @@ class V3Writer:
         flag=bool(scan.get("scan_success",False))
         def vector(values):
             return np.concatenate([values[k]["qpos"] for k in ("left_arm","right_arm","left_ee","right_ee")]).astype(np.float32)
+        state=np.r_[np.float32(flag),vector(states)] if self.include_scan else vector(states)
         barcode=(scan.get("barcode") or "").encode("ascii")
-        frame={"observation.state":np.r_[np.float32(flag),vector(states)],"action":vector(actions),
+        frame={"observation.state":state,"action":vector(actions),
                "task":self.goal,"episode_s":np.array([timestamps["episode_s"]],np.float64),
                "scan_trigger":np.array([scan.get("scan_trigger",False)],np.uint8),
                "barcode_ascii":np.frombuffer(barcode.ljust(14,b"\0"),np.uint8).copy(),
@@ -156,18 +158,21 @@ class V3Writer:
             self.lock.close()
 
 
-def worker(root,fps):
+def worker(root,fps,include_scan=False):
     import json
     import cv2  # Load OpenCV in the encoder environment before torchvision.
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from data_processing.constants import ROBOT_CONFIGS
     motors=list(ROBOT_CONFIGS["Unitree_G1_Dex1"].motors)
+    state_names=["scan_success",*motors] if include_scan else motors
     from tempfile import TemporaryDirectory
     staging = None
     ds=None
     if root.exists():
         info=json.loads((root/"meta/info.json").read_text())
-        if info["codebase_version"]!="v3.0" or info["fps"]!=fps or "barcode_ascii" not in info["features"]:
+        state_info=info["features"].get("observation.state",{})
+        if (info["codebase_version"]!="v3.0" or info["fps"]!=fps or "barcode_ascii" not in info["features"]
+                or state_info.get("shape")!=[len(state_names)] or state_info.get("names")!=state_names):
             raise ValueError("Output is not a compatible G1-D v3 recording")
         ds=LeRobotDataset(root.name,root=root,video_backend="pyav")
     # Keep protocol messages separate from the dataset library's output.
@@ -182,7 +187,7 @@ def worker(root,fps):
             command,frame="close",None
         if command=="frame":
             if ds is None:
-                features={"observation.state":{"dtype":"float32","shape":(17,),"names":["scan_success",*motors]},
+                features={"observation.state":{"dtype":"float32","shape":(len(state_names),),"names":state_names},
                           "action":{"dtype":"float32","shape":(16,),"names":motors}}
                 for k in frame:
                     if k in features or k == "task" or k.startswith("observation.images."):
@@ -226,4 +231,4 @@ def worker(root,fps):
 
 
 if __name__=="__main__":
-    worker(Path(sys.argv[1]),int(sys.argv[2]))
+    worker(Path(sys.argv[1]),int(sys.argv[2]),bool(int(sys.argv[3])) if len(sys.argv)>3 else False)
