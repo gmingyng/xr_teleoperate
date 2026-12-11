@@ -6,6 +6,7 @@ import asyncio
 import threading
 import cv2
 import os
+import signal
 import time
 from pathlib import Path
 from typing import Literal
@@ -179,6 +180,9 @@ class TeleVuer:
         self.process.start()
     
     def _vuer_run(self):
+        # A forked server must not inherit the recorder's lifecycle handlers.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
         try:
             self.vuer.run()
         except KeyboardInterrupt:
@@ -208,8 +212,13 @@ class TeleVuer:
         self.new_frame_event.set()
 
     def close(self):
-        self.process.terminate()
-        self.process.join(timeout=0.5)
+        if self.process.is_alive():
+            self.process.terminate()
+            self.process.join(timeout=0.5)
+            if self.process.is_alive():
+                # An open WebSocket can hold up graceful server shutdown.
+                self.process.kill()
+        self.process.join()
         if self.display_mode in ("immersive", "ego") and not self.webrtc:
             self.stop_writer_event.set()
             self.new_frame_event.set()

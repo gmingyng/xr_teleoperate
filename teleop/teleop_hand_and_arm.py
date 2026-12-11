@@ -18,6 +18,7 @@ import pinocchio as pin
 import os 
 import subprocess
 import sys
+import signal
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
@@ -39,6 +40,7 @@ from teleop.utils.robot_config import (
 )
 from teleop.utils.output_gate import motion_input_is_live, set_shared_flag, shared_flag_is_set
 from teleop.utils.controller_controls import ControllerButtons, ControllerControlMapper
+from teleop._record_with_reset import hold_reset_until_enter
 from teleop.utils.recording_schema import (
     G1D_BODY_JOINT_NAMES,
     LEFT_ARM_INDICES,
@@ -102,6 +104,9 @@ class RecordingVoice:
 
     def started(self):
         self.voice_queue.put("开始录制")
+
+    def begin_saving(self):
+        self.voice_queue.put("开始保存")
 
     def saved(self):
         self.voice_queue.put("已保存")
@@ -297,6 +302,8 @@ if __name__ == '__main__':
     parser.add_argument("--barcode-scanner", action="store_true", help="Record THOR product scans in _unitree")
     parser.add_argument("--arm-reset-speed", type=float, default=0.5, metavar="RAD_S",
                         help="Per-joint X/A reset target increment per second (default: 0.5 rad/s)")
+    parser.add_argument("--continuous-reset-hold", action="store_true",
+                        help="Keep arm output active through reset, waiting and recording")
     parser.add_argument("--record-format", choices=("raw","lerobot_v3"), default="raw")
     args = parser.parse_args()
     if args.record_format == "lerobot_v3" and (not args.record or args.ee != "dex1_internal" or args.ipc):
@@ -308,6 +315,14 @@ if __name__ == '__main__':
     if args.xr_deadman_s <= 0:
         parser.error("--xr-deadman-s must be positive")
     args.arm = normalize_arm_name(args.arm)
+    if args.continuous_reset_hold and (
+        args.arm != SUPPORTED_ARM or args.ee != "dex1_internal" or args.base_type != "legs"
+        or not args.record or args.input_mode != "controller" or args.control_source != "controller"
+        or args.ipc or args.use_waist_yaw or args.use_waist_pitch
+        or not np.isfinite(args.frequency) or args.frequency <= 0
+    ):
+        parser.error("--continuous-reset-hold requires G1-29, internal Dex1, legs, "
+                     "controller-only recording and a positive frequency")
     if args.arm == "G1_23":
         parser.error(unsupported_arm_message(args.arm))
     if args.ee == "dex3" and args.input_mode != "hand":
@@ -344,6 +359,60 @@ if __name__ == '__main__':
     scanner = None
     recording_voice = None
     command_record = DataBuffer()
+    pause_requested = False
+    holding_reset = args.continuous_reset_hold
+
+    def open_xr():
+        global img_client, camera_config, tv_wrapper
+        # image client
+        img_client = ImageClient(host=args.img_server_ip, request_bgr=True)
+        camera_config = img_client.get_cam_config()
+        logger_mp.debug(f"Camera config: {camera_config}")
+
+        # televuer_wrapper: obtain hand pose data from the XR device and transmit the robot's head camera image to the XR device.
+        tv_wrapper = TeleVuerWrapper(use_hand_tracking=args.input_mode == "hand",
+                                     binocular=camera_config['head_camera']['binocular'],
+                                     img_shape=camera_config['head_camera']['image_shape'],
+                                     # maybe should decrease fps for better performance?
+                                     # https://github.com/unitreerobotics/xr_teleoperate/issues/172
+                                     # display_fps=camera_config['head_camera']['fps'] ? args.frequency? 30.0?
+                                     display_mode=args.display_mode,
+                                     webrtc=camera_config['head_camera']['enable_webrtc'],
+                                     webrtc_url=f"https://{args.img_server_ip}:{camera_config['head_camera']['webrtc_port']}/offer",
+                                     arm_reference_mode="head_yaw" # another choice is "head_position".
+                                     )
+
+    def handle_recording_interrupt(signum, _frame):
+        global pause_requested
+        if holding_reset or signum == signal.SIGTERM:
+            raise SystemExit(130)
+        pause_requested = True
+
+    def send_held_arm_target(joints):
+        if not np.isfinite(joints).all():
+            raise ValueError("Invalid arm feedback for position hold")
+        robot = arm_ik.reduced_robot
+        gravity = pin.computeGeneralizedGravity(robot.model, robot.data, joints).copy()
+        arm_ctrl.ctrl_dual_arm(joints, gravity)
+        set_shared_flag(output_enabled, True)
+
+    def wait_at_reset(finish_episode=None):
+        global holding_reset, pause_requested
+        holding_reset = True
+        pause_requested = False
+        set_shared_flag(xr_motion_data_ready, False)
+        try:
+            hold_reset_until_enter(
+                arm_ctrl.get_current_dual_arm_q, send_held_arm_target,
+                frequency=args.frequency, speed=args.arm_reset_speed, logger=logger_mp,
+                finish_episode=finish_episode,
+            )
+        finally:
+            holding_reset = False
+
+    if args.continuous_reset_hold:
+        signal.signal(signal.SIGINT, handle_recording_interrupt)
+        signal.signal(signal.SIGTERM, handle_recording_interrupt)
 
     try:
         if args.sim:
@@ -362,23 +431,8 @@ if __name__ == '__main__':
                                                       daemon=True)
             listen_keyboard_thread.start()
 
-        # image client
-        img_client = ImageClient(host=args.img_server_ip, request_bgr=True)
-        camera_config = img_client.get_cam_config()
-        logger_mp.debug(f"Camera config: {camera_config}")
+        open_xr()
 
-        # televuer_wrapper: obtain hand pose data from the XR device and transmit the robot's head camera image to the XR device.
-        tv_wrapper = TeleVuerWrapper(use_hand_tracking=args.input_mode == "hand", 
-                                     binocular=camera_config['head_camera']['binocular'],
-                                     img_shape=camera_config['head_camera']['image_shape'],
-                                     # maybe should decrease fps for better performance?
-                                     # https://github.com/unitreerobotics/xr_teleoperate/issues/172
-                                     # display_fps=camera_config['head_camera']['fps'] ? args.frequency? 30.0?
-                                     display_mode=args.display_mode,
-                                     webrtc=camera_config['head_camera']['enable_webrtc'],
-                                     webrtc_url=f"https://{args.img_server_ip}:{camera_config['head_camera']['webrtc_port']}/offer",
-                                     arm_reference_mode="head_yaw" # another choice is "head_position".
-                                     )
         controller_mapper = (
             ControllerControlMapper()
             if args.control_source in ("controller", "both")
@@ -432,6 +486,10 @@ if __name__ == '__main__':
             message = unsupported_arm_message(args.arm)
             logger_mp.warning(message)
             raise NotImplementedError(message)
+
+        if args.continuous_reset_hold:
+            send_held_arm_target(arm_ctrl.get_current_dual_arm_q())
+            holding_reset = False
 
         # end-effector
         if args.ee == "dex3":
@@ -593,9 +651,10 @@ if __name__ == '__main__':
             writer_hooks = {}
             if not args.sim and args.control_source in ("controller", "both"):
                 recording_voice = RecordingVoice()
-                if writer_type is EpisodeWriter:
-                    writer_hooks = dict(on_episode_started=recording_voice.started,
-                                        on_episode_saved=recording_voice.saved)
+                writer_hooks = dict(on_episode_started=recording_voice.started,
+                                    on_episode_saved=recording_voice.saved)
+                if args.record_format == "lerobot_v3":
+                    writer_hooks["on_episode_saving"] = recording_voice.begin_saving
             recorder = writer_type(
                 task_dir=os.path.join(args.task_dir, name),
                 task_goal=args.task_goal, task_desc=args.task_desc, task_steps=args.task_steps,
@@ -606,12 +665,12 @@ if __name__ == '__main__':
         arm_modes = ["hold", "hold"]
         hold_targets = [None, None]
         wrist_references = [None, None]
-        wait_neutral = False
+        wait_neutral = args.continuous_reset_hold
 
         discard_after_reset_command = False
 
         def process_controller_controls(tele_data, xr_motion_live):
-            global START, RECORD_RUNNING, RECORD_TOGGLE, wait_neutral, discard_after_reset_command
+            global START, RECORD_RUNNING, RECORD_TOGGLE, wait_neutral, discard_after_reset_command, pause_requested
             if controller_mapper is None:
                 return None
 
@@ -646,8 +705,12 @@ if __name__ == '__main__':
                         discard_after_reset_command = True
                         logger_mp.info("[Controller] A+X canceled recording; returning both arms to reset")
                     else:
-                        set_shared_flag(output_enabled, False)
+                        if not args.continuous_reset_hold:
+                            set_shared_flag(output_enabled, False)
                         recorder.discard_episode()
+                    return actions
+                if args.continuous_reset_hold:
+                    pause_requested = True
                     return actions
                 logger_mp.info("[Controller] A+X pressed; graceful process shutdown requested")
                 on_press('q')
@@ -690,14 +753,20 @@ if __name__ == '__main__':
                     right_gripper_squeeze_value.value = tele_data.right_ctrl_squeezeValue
 
         if args.control_source == "controller":
-            logger_mp.info("Controller controls: Y/B=track left/right, X/A=reset left/right, B+Y=record toggle/save, A+X=discard and pause while recording, otherwise quit, Grip=toggle Dex1 hold")
+            idle_action = "reset and wait for Enter" if args.continuous_reset_hold else "quit"
+            logger_mp.info(f"Controller controls: Y/B=track left/right, X/A=reset left/right, "
+                           f"B+Y=record toggle/save, A+X=discard while recording, otherwise {idle_action}, "
+                           f"Grip=toggle Dex1 hold")
         elif args.control_source == "both":
             logger_mp.info("Controls: keyboard r/s/q or controller Y/B=track left/right, X/A=reset left/right, B+Y=record toggle/save, A+X=discard and pause while recording, otherwise quit; Grip toggles Dex1 hold")
         else:
             logger_mp.info("Keyboard controls: r=start/re-arm, s=record toggle, q=quit")
 
-        logger_mp.info("Startup ready-pose motion disabled for G1-D; waiting for start")
-        set_shared_flag(output_enabled, False)
+        if args.continuous_reset_hold:
+            logger_mp.info("Holding the current arm pose. Press B+Y to start recording. Ctrl+C returns both arms to reset.")
+        else:
+            logger_mp.info("Startup ready-pose motion disabled for G1-D; waiting for start")
+            set_shared_flag(output_enabled, False)
 
         READY = True                  # now ready to (1) enter START state
         while controller_mapper is None and not START and not STOP:
@@ -712,6 +781,18 @@ if __name__ == '__main__':
         right_wrist_img = None
         # main loop. robot start to follow VR user's motion
         while not STOP:
+            if pause_requested:
+                START = False
+                RECORD_TOGGLE = False
+                arm_modes[:] = ["hold", "hold"]
+                wrist_references[:] = [None, None]
+                hold_targets[:] = [None, None]
+                wait_neutral = True
+                finish_episode = recorder.save_episode if RECORD_RUNNING else None
+                RECORD_RUNNING = False
+                wait_at_reset(finish_episode)
+                continue
+
             start_time = time.time()
             # get image
             if camera_config['head_camera']['enable_zmq']:
@@ -752,6 +833,8 @@ if __name__ == '__main__':
             controller_actions = process_controller_controls(tele_data, xr_motion_live)
             if STOP:
                 break
+            if pause_requested:
+                continue
 
             # logger_mp.info(f"tele_data: {tele_data}")
             if args.ee in ("dex3", "inspire_ftp", "inspire_dfx", "brainco") and args.input_mode == "hand":
@@ -778,19 +861,28 @@ if __name__ == '__main__':
             else:
                 pass
             with xr_motion_data_ready.get_lock():
+                xr_motion_was_live = xr_motion_data_ready.value
                 xr_motion_data_ready.value = xr_motion_live
 
             if not xr_motion_live:
-                set_shared_flag(output_enabled, False)
+                if args.continuous_reset_hold:
+                    if xr_motion_was_live:
+                        send_held_arm_target(arm_ctrl.get_current_dual_arm_q())
+                else:
+                    set_shared_flag(output_enabled, False)
                 if mobile_ctrl is not None:
                     mobile_ctrl.g1_height_action_array_in[0] = 0.0
                     if mobile_ctrl.g1_move_action_array_in is not None:
                         mobile_ctrl.g1_move_action_array_in[:] = [0.0, 0.0]
                 if START:
                     START = False
-                    logger_mp.warning("XR motion input is stale; hardware output disabled. Press start again after XR recovers.")
+                    if not args.continuous_reset_hold:
+                        logger_mp.warning("XR motion input is stale; hardware output disabled. Press start again after XR recovers.")
                 if not waiting_for_xr_logged:
-                    logger_mp.warning("XR motion data is not live; hardware output remains disabled.")
+                    if args.continuous_reset_hold:
+                        logger_mp.warning("XR motion input is unavailable; arms are holding position.")
+                    else:
+                        logger_mp.warning("XR motion data is not live; hardware output remains disabled.")
                     waiting_for_xr_logged = True
                 time_elapsed = time.time() - start_time
                 time.sleep(max(0, (1 / args.frequency) - time_elapsed))
@@ -800,7 +892,10 @@ if __name__ == '__main__':
             arm_control_active = START or any(mode != "hold" for mode in arm_modes)
             if not arm_control_active and not RECORD_RUNNING:
                 if not waiting_for_rearm_logged:
-                    logger_mp.info("XR motion input is live; press start to re-enable hardware output.")
+                    if args.continuous_reset_hold:
+                        logger_mp.info("XR motion input is live; press Y or B to take over an arm.")
+                    else:
+                        logger_mp.info("XR motion input is live; press start to re-enable hardware output.")
                     waiting_for_rearm_logged = True
                 time_elapsed = time.time() - start_time
                 time.sleep(max(0, (1 / args.frequency) - time_elapsed))
@@ -1203,6 +1298,11 @@ if __name__ == '__main__':
                             operator=operator,
                             quality=quality,
                         )
+
+                    if args.record_format == "lerobot_v3" and recorder.dropped:
+                        recorder.discard_episode()
+                        RECORD_RUNNING = False
+                        logger_mp.warning("[Recording] Episode discarded due to writer overload. Press B+Y to start a new episode.")
 
             current_time = time.time()
             time_elapsed = current_time - start_time

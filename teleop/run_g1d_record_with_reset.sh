@@ -19,6 +19,7 @@ record_cmd=(
     --record-format lerobot_v3
     --task-dir "$HOME/g1d_dataset"
     --headless
+    --continuous-reset-hold
     "$@"
 )
 

@@ -1,4 +1,7 @@
 """Bounded frame handoff from tv to one LeRobot v3 writer in its own environment."""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import fcntl
 import os
 from pathlib import Path
@@ -6,15 +9,21 @@ import pickle
 from queue import SimpleQueue
 import subprocess
 import sys
-from threading import BoundedSemaphore, Lock, Thread
+from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 
 import numpy as np
 
 
 class V3Writer:
-    def __init__(self, task_dir, task_goal, frequency, extra_info, *, scanner=None, include_scan=None, **unused):
+    def __init__(self, task_dir, task_goal, frequency, extra_info, *, scanner=None, include_scan=None,
+                 on_episode_started=None, on_episode_saving=None, on_episode_saved=None, worker_stderr=None,
+                 **unused):
         self.scanner = scanner
+        self.on_episode_started = on_episode_started
+        self.on_episode_saving = on_episode_saving
+        self.on_episode_saved = on_episode_saved
         self.include_scan = (scanner is not None) if include_scan is None else bool(include_scan)
         self.goal = task_goal
         self.mapping = extra_info["camera_mapping"]
@@ -31,7 +40,7 @@ class V3Writer:
                    HF_HUB_OFFLINE="1", OPENBLAS_NUM_THREADS="1")
         python = os.environ.get("LEROBOT_PYTHON", str(Path.home()/"miniconda3/envs/unitree_lerobot/bin/python"))
         self.proc = subprocess.Popen([python,__file__,str(root),str(int(frequency)),str(int(self.include_scan))], env=env,
-                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+                                     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=worker_stderr)
         try:
             if self.proc.stdout.readline() != b"READY\n":
                 raise RuntimeError("LeRobot writer failed to initialize; see stderr")
@@ -41,12 +50,13 @@ class V3Writer:
             self.lock.close()
             raise
         self.queue = SimpleQueue()
-        self.slots = BoundedSemaphore(256)
+        self.slots = BoundedSemaphore(1024)
         self.save_lock = Lock()
         self.pending_saves = 0
         self.start = None
         self.failed = None
         self.dropped = False
+        self.episode_dropped = Event()
         self.thread = Thread(target=self._send, daemon=True)
         self.thread.start()
 
@@ -54,13 +64,23 @@ class V3Writer:
         try:
             while True:
                 cmd,payload = self.queue.get()
+                if cmd == "frame":
+                    episode_dropped, payload = payload
+                    if episode_dropped.is_set():
+                        self.slots.release()
+                        continue
                 pickle.dump((cmd,payload),self.proc.stdin,protocol=5)
                 self.proc.stdin.flush()
                 if cmd=="frame":
                     self.slots.release()
                 elif cmd=="save":
-                    if self.proc.stdout.readline() != b"SAVE_DONE\n":
+                    reply = self.proc.stdout.readline()
+                    if reply not in (b"SAVE_DONE\n", b"SAVE_EMPTY\n"):
                         raise RuntimeError("LeRobot worker did not acknowledge the save")
+                    if reply == b"SAVE_DONE\n" and self.on_episode_saved is not None:
+                        self.on_episode_saved()
+                    if reply == b"SAVE_EMPTY\n":
+                        print("LeRobot episode not saved: no frames were captured", file=sys.stderr, flush=True)
                     with self.save_lock:
                         self.pending_saves -= 1
                 if cmd=="close":
@@ -90,20 +110,28 @@ class V3Writer:
             return False
         self.start=time.monotonic_ns() if start_ns is None else start_ns
         self.dropped=False
+        self.episode_dropped = Event()
         if self.scanner:
             self.scanner.begin(self.start)
+        if self.on_episode_started is not None:
+            self.on_episode_started()
         return True
 
     def get_episode_elapsed_s(self, ns):
         return (ns-self.start)/1e9
 
-    def add_item(self, colors, states, actions, timestamps, operator, unitree=None, quality=None, **unused):
+    def add_item(self, colors, states, actions, timestamps, operator, unitree=None, quality=None, *,
+                 wait_for_slot=False, **unused):
         self.is_ready()
         if self.start is None or self.dropped:
             return
-        if not self.slots.acquire(blocking=False):
+        if wait_for_slot:
+            while not self.slots.acquire(timeout=0.25):
+                self._check_worker()
+        elif not self.slots.acquire(blocking=False):
             print("LeRobot queue full: discarding this incomplete episode",file=sys.stderr,flush=True)
             self.dropped=True
+            self.episode_dropped.set()
             self.queue.put(("discard",None))
             return
         ns=timestamps["monotonic_ns"]
@@ -127,22 +155,25 @@ class V3Writer:
             received = cameras.get(src, {}).get("received_monotonic_ns")
             frame["received_ns."+name] = np.array([-1 if received is None else received], dtype=np.int64)
             frame["observation.images."+name]=np.ascontiguousarray(colors[src][:,:,::-1])
-        self.queue.put(("frame",frame))
+        self.queue.put(("frame", (self.episode_dropped, frame)))
 
-    def _finish(self,command):
+    def _finish(self,command,summary=None):
         if self.start is None:
             return False
-        summary=self.scanner.finish() if self.scanner else None
+        if self.scanner:
+            summary=self.scanner.finish()
         if not self.dropped:
             if command == "save":
+                if self.on_episode_saving is not None:
+                    self.on_episode_saving()
                 with self.save_lock:
                     self.pending_saves += 1
             self.queue.put((command,summary))
         self.start=None
         return True
 
-    def save_episode(self):
-        return self._finish("save")
+    def save_episode(self, *, scan_summary=None):
+        return self._finish("save", scan_summary)
 
     def discard_episode(self):
         return self._finish("discard")
@@ -158,15 +189,45 @@ class V3Writer:
             self.lock.close()
 
 
+class ParallelPngWriter:
+    def __init__(self, cv2, pool):
+        self.cv2 = cv2
+        self.pool = pool
+        self.pending = deque()
+        self.png_options = [cv2.IMWRITE_PNG_COMPRESSION, 1, cv2.IMWRITE_PNG_STRATEGY,
+                            cv2.IMWRITE_PNG_STRATEGY_RLE]
+
+    def save_image(self, image, fpath):
+        if len(self.pending) >= 32:
+            self.pending.popleft().result()
+        self.pending.append(self.pool.submit(self.write_png, image, fpath))
+
+    def write_png(self, image, fpath):
+        bgr = self.cv2.cvtColor(image, self.cv2.COLOR_RGB2BGR)
+        if not self.cv2.imwrite(str(fpath), bgr, self.png_options):
+            raise OSError(f"Failed to write camera frame {fpath}")
+
+    def wait_until_done(self):
+        while self.pending:
+            self.pending.popleft().result()
+
+
 def worker(root,fps,include_scan=False):
-    import json
     import cv2  # Load OpenCV in the encoder environment before torchvision.
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
     from data_processing.constants import ROBOT_CONFIGS
-    motors=list(ROBOT_CONFIGS["Unitree_G1_Dex1"].motors)
-    state_names=["scan_success",*motors] if include_scan else motors
-    from tempfile import TemporaryDirectory
-    staging = None
+    motors = list(ROBOT_CONFIGS["Unitree_G1_Dex1"].motors)
+    state_names = ["scan_success", *motors] if include_scan else motors
+    staging = nullcontext(None) if root.exists() else TemporaryDirectory(prefix="."+root.name+"-", dir=root.parent)
+    cv2.setNumThreads(1)
+    with staging as staging_dir, ThreadPoolExecutor(max_workers=4) as pool:
+        staging_root = Path(staging_dir) / root.name if staging_dir is not None else None
+        write_dataset(root, fps, motors, state_names, staging_root, ParallelPngWriter(cv2, pool), LeRobotDataset)
+
+
+def write_dataset(root, fps, motors, state_names, staging_root, image_writer, LeRobotDataset):
+    import json
+
     ds=None
     if root.exists():
         info=json.loads((root/"meta/info.json").read_text())
@@ -175,6 +236,7 @@ def worker(root,fps,include_scan=False):
                 or state_info.get("shape")!=[len(state_names)] or state_info.get("names")!=state_names):
             raise ValueError("Output is not a compatible G1-D v3 recording")
         ds=LeRobotDataset(root.name,root=root,video_backend="pyav")
+        ds.image_writer = image_writer
     # Keep protocol messages separate from the dataset library's output.
     replies = sys.stdout
     sys.stdout = sys.stderr
@@ -196,37 +258,37 @@ def worker(root,fps,include_scan=False):
                 for k in frame:
                     if k.startswith("observation.images."):
                         features[k]={"dtype":"video","shape":frame[k].shape,"names":["height","width","channel"]}
-                staging = TemporaryDirectory(prefix="."+root.name+"-", dir=root.parent)
-                ds=LeRobotDataset.create(root.name,root=Path(staging.name)/root.name,fps=fps,features=features,robot_type="Unitree_G1_Dex1")
+                ds=LeRobotDataset.create(root.name,root=staging_root,fps=fps,features=features,robot_type="Unitree_G1_Dex1")
+                ds.image_writer = image_writer
             # Existing recordings retain their original feature schema when appended.
             for key in list(frame):
                 if (key in ("sample_monotonic_ns","state_received_ns","robot_tick") or key.startswith("received_ns.")) and key not in ds.features:
                     del frame[key]
             ds.add_frame(frame)
             count+=1
-        elif command=="save" and count:
+        elif command=="save":
+            if not count:
+                print("SAVE_EMPTY", file=replies, flush=True)
+                continue
             index=ds.meta.total_episodes
             ds.save_episode()
-            if staging is not None:
+            if staging_root is not None:
                 ds.finalize()
-                (Path(staging.name)/root.name).rename(root)
-                staging.cleanup()
-                staging = None
+                staging_root.rename(root)
+                staging_root = None
                 ds = LeRobotDataset(root.name,root=root,video_backend="pyav")
+                ds.image_writer = image_writer
             if frame and frame.get("scan_event"):
                 with (root/"meta/scan_events.jsonl").open("a") as f:
                     print(json.dumps({"episode_index":index,**frame}),file=f)
             count=0
+            print("SAVE_DONE", file=replies, flush=True)
         elif command in ("discard","close") and count:
             ds.clear_episode_buffer(delete_images=True)
             count=0
-        if command == "save":
-            print("SAVE_DONE", file=replies, flush=True)
         if command=="close":
             if ds is not None:
                 ds.finalize()
-            if staging is not None:
-                staging.cleanup()
             return
 
 
