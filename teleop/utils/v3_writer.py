@@ -146,6 +146,8 @@ class V3Writer:
                "scan_trigger":np.array([scan.get("scan_trigger",False)],np.uint8),
                "barcode_ascii":np.frombuffer(barcode.ljust(14,b"\0"),np.uint8).copy(),
                "clutch":np.array([operator.get(side+"_clutch", operator.get(side+"_grip_pressed", False)) for side in ("left","right")],np.uint8)}
+        if "action_source_id" in operator:
+            frame["action_source_id"] = np.array([operator["action_source_id"]], dtype=np.uint8)
         cameras = (quality or {}).get("cameras", {})
         frame["sample_monotonic_ns"] = np.array([ns], dtype=np.int64)
         frame["state_received_ns"] = np.array([timestamps.get("state_received_ns", -1)], dtype=np.int64)

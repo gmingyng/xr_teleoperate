@@ -107,6 +107,25 @@ PYTHONPATH=src python -m hardware.camera_web \
 
 普通遥操在原命令加 `--record --record-format lerobot_v3`，使用内置 Dex1 和四路相机。DAgger 在执行命令中加 `--execute --record-format lerobot_v3`。扫码任务同时使用 `--barcode-scanner`。省略格式参数使用原始 JSON 模式。
 
-输出在原任务目录名后加 `_lerobot_v3`。B+Y 提交或开启普通示范，录制中 A+X 丢弃。DAgger 每次松开全部 Grip 提交一个人工纠错段。退出后等待写入进程结束再拷贝或训练。控制终端使用 tv，写入进程默认使用 ~/miniconda3/envs/unitree_lerobot/bin/python，可通过 LEROBOT_PYTHON 指定解释器。队列满会提示并丢弃当前不完整段。
+输出在原任务目录名后加 `_lerobot_v3`。B+Y 提交或开启普通示范，录制中 A+X 丢弃。DAgger 录制整段，详见下文。退出后等待写入进程结束再拷贝或训练。控制终端使用 tv，写入进程默认使用 ~/miniconda3/envs/unitree_lerobot/bin/python，可通过 LEROBOT_PYTHON 指定解释器。队列满会提示并丢弃当前不完整段。
 
 未启用 `--barcode-scanner` 时磁盘 state 为 16 维 `[L7, R7, Lgrip, Rgrip]`，启用 `--barcode-scanner` 时为 17 维 `[scan_success, L7, R7, Lgrip, Rgrip]`；action 为 16 维绝对电机目标。每帧另存 episode_s、scan_trigger、barcode_ascii（零填充 ASCII）和左右 clutch。
+
+### DAgger 整段采集
+
+在仓库根目录、tv 环境中运行以下命令，将 URL 和任务描述替换为当前模型的配置。
+
+```bash
+python -m teleop.teleop_dagger --url ws://192.168.66.200:8000 --prompt "pick and place the object on the shelf" --task-dir ~/zhoumy/g1d_recordings/dagger_full01 --record-format lerobot_v3
+```
+
+不带 `--execute` 只读观测、推理和模拟切换，不回零、不下发动作、不写数据。加上 `--execute` 后启动即执行双臂回零，随后持续推理但不执行策略。启动和每次回零后先松开所有面键。
+
+- B+Y 开始整段录制并从新观测请求动作。再次 B+Y 保存，A+X 丢弃，两者都会回零并返回预览。
+- 单键松开时生效。Y / B 接管左 / 右臂，X / A 释放左 / 右臂。人工期间另一侧保持，全部释放后重新推理。Trigger 相对控制夹爪，Grip 不切换录制。
+- XR 失联会冻结并提交中断片段，不自动回零。Ctrl+C 退出并提交活动片段。训练前检查中断片段。
+- v3 请使用新目录。action_source_id 为 0 时等待推理（记录上一目标或切换时反馈），1 为策略，2 为人工。clutch 对应左、右人工控制标记。训练专家动作时按来源和侧别筛选。
+
+#### TTRTC (bag_obj_v1)
+
+Start examples.g1d.main with --config pi05_g1d_full_ttrtc --checkpoint PATH --rtc. Add --rtc --rtc-prefix-len 8 --max-execute 20 to teleop.teleop_dagger. Verify preview without --execute first. Preview and the first request after takeover use no prefix. Overlapping requests send rtc_prefix and rtc_delay.

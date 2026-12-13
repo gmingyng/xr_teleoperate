@@ -34,8 +34,8 @@
   "cameras": {
     "streams": {
       "head": "tcp://192.168.123.164:55555",
-      "left_wrist": "tcp://192.168.123.164:55556",
-      "right_wrist": "tcp://192.168.123.164:55557"
+      "left_wrist": "tcp://192.168.123.164:55557",
+      "right_wrist": "tcp://192.168.123.164:55556"
     },
     "head_view": "left", "image_size": [224,224],
     "stale_after_s": 0.5, "startup_timeout_s": 10.0, "max_skew_s": 0.2
@@ -44,7 +44,7 @@
     "url": "ws://127.0.0.1:8000", "protocol": "openpi",
     "api_key_env": "OPENPI_API_KEY", "timeout_s": 5.0, "reconnect_s": 1.0,
     "state_key": "observation/state", "prompt_key": "prompt", "image_container_key": null,
-    "image_keys": {"head": "observation/images/high", "left_wrist": "observation/images/right_wrist", "right_wrist": "observation/images/left_wrist"},
+    "image_keys": {"head": "observation/images/high", "left_wrist": "observation/images/left_wrist", "right_wrist": "observation/images/right_wrist"},
     "action_frame": "base", "include_grippers": true,
     "open_q2": [2.3,2.3], "closed_q2": [0,0],
     "gripper_command_limits": [[0, 0], [5.4, 5.4]],

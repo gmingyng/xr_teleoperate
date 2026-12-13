@@ -1,5 +1,6 @@
-"""Interactive G1-D DAgger: hold a PICO Grip to demonstrate a correction."""
+"""Interactive G1-D DAgger: record complete policy and human rollouts."""
 import argparse
+import math
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -8,18 +9,22 @@ import time
 
 import numpy as np
 
+from teleop.utils.controller_controls import ControllerButtons, ControllerControlMapper
 from teleop.utils.output_gate import motion_input_is_live
 from teleop.utils.barcode import BarcodeReceiver
 from unitree_openpi.policy_protocol import joint_state_vector, parse_joint_actions
 from unitree_openpi.robot_ctrl.controller import EEFController
 from unitree_openpi.robot_ctrl.dds import G1DDSBackend
 from unitree_openpi.robot_ctrl.kinematics import G1DKinematics
+from unitree_openpi.robot_ctrl.joint_motion import joint_limits
+from unitree_openpi.scripts.reset_dual_arms import move_to_reset
 from unitree_openpi.utils.cameras import CameraCapture
 from unitree_openpi.utils.config import load_config
 from unitree_openpi.utils.ownership import ControllerLease
 from unitree_openpi.utils.websocket import PolicyClient
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE_ID = {"hold": 0, "policy": 1, "human": 2}
 SIDES = ("left", "right")
 CAMERAS = dict(zip(("color_0","color_1","color_2","color_3"),
                    ("cam_left_high","cam_right_high","cam_left_wrist","cam_right_wrist")))
@@ -81,16 +86,51 @@ def parts(row):
              ("right_arm",slice(8,15)), ("right_ee",slice(15,16)))}
 
 
-def predict(client, obs, state_dim):
+def predict(client, obs, state_dim, rtc=False, *, warmup_timeout=None):
     if client.connection is None:
         spec = client.connect()["g1d"]
         if (spec["action_space"], spec["action_representation"], spec["state_dim"],
             spec["action_dim"], spec.get("gripper_units")) != ("joint","absolute",state_dim,16,"motor_position"):
             raise ValueError("Incompatible G1-D joint policy")
-    response = client.infer(obs)
+    if rtc:
+        spec = client.metadata["g1d"]
+        if not spec.get("rtc") or spec.get("rtc_mode") != "ttrtc":
+            raise ValueError("Expected rtc_mode=ttrtc. Check the training config and server --rtc")
+        horizon = spec.get("action_horizon")
+        if type(horizon) is not int or not 2 <= horizon <= 64:
+            raise ValueError("Invalid RTC action horizon")
+    try:
+        if warmup_timeout is None:
+            response = client.infer(obs)
+        else:
+            response = client.infer(obs, timeout_s=warmup_timeout)
+    except TimeoutError:
+        # A late response must never be consumed by the next request.
+        client.close()
+        raise
     if response.get("observation_id", obs["_unitree"]["sequence"]) != obs["_unitree"]["sequence"]:
         raise ValueError("Mismatched observation_id")
+    if rtc:
+        chunk = parse_joint_actions(response, max_steps=horizon, dtype=np.float32)
+        if len(chunk) != horizon:
+            raise ValueError("Incomplete RTC response")
+        return chunk
     return parse_joint_actions(response)
+
+
+def warmup_policy(client, obs, rtc, prefix_len, timeout):
+    """Exercise both samplers off the control path. Never return executable actions."""
+    dim = len(obs["observation/state"])
+    started = time.monotonic()
+    actions = predict(client, obs, dim, rtc, warmup_timeout=timeout)
+    print(f"Policy warmup: {time.monotonic()-started:.2f}s", flush=True)
+    if rtc:
+        prefix = actions[:prefix_len].copy()
+        meta = dict(obs["_unitree"], sequence=obs["_unitree"]["sequence"] + 1)
+        guided = dict(obs, _unitree=meta, rtc_prefix=prefix, rtc_delay=1)
+        started = time.monotonic()
+        predict(client, guided, dim, True, warmup_timeout=timeout)
+        print(f"TTRTC prefix warmup: {time.monotonic()-started:.2f}s", flush=True)
 
 
 def run(args):
@@ -124,61 +164,102 @@ def run(args):
                                  image_size=cfg["cameras"]["image_size"], rerun_log=False,
                                  extra_info={"camera_mapping": CAMERAS})
 
-        # Each intervention owns its writer. A quick re-grip can open the next
-        # episode while the previous writer drains its JPEG queue.
-        finalizer = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         shared_writer = None
         if args.record_format == "lerobot_v3" and args.execute:
             from teleop.utils.v3_writer import V3Writer
-            shared_writer = V3Writer(str(args.task_dir)+"_lerobot_v3", task_goal=args.prompt,
+            import json
+            root = Path(str(args.task_dir) + "_lerobot_v3")
+            info = root / "meta/info.json"
+            if info.exists() and "action_source_id" not in json.loads(info.read_text())["features"]:
+                raise ValueError("Choose a new --task-dir for full episodes with action_source_id")
+            shared_writer = V3Writer(str(root), task_goal=args.prompt,
                                      frequency=args.hz, extra_info={"camera_mapping": CAMERAS},
                                      include_scan=bool(scanner))
             stack.callback(shared_writer.close)
 
-        def finish_segment(writer):
-            if writer is shared_writer:
-                writer.save_episode()
-            else:
-                finalizer.submit(writer.close)
-
         recorder = None
 
-        def close_active_writer():
-            if recorder is not None and recorder is not shared_writer:
-                recorder.close()
+        def finish_episode(discard=False):
+            nonlocal recorder
+            if recorder is None:
+                return
+            writer, recorder = recorder, None
+            if discard:
+                writer.discard_episode()
+            if writer is shared_writer:
+                if not discard:
+                    writer.save_episode()
+            else:
+                writer.close()
 
-        stack.callback(close_active_writer)
+        stack.callback(finish_episode)
         client = PolicyClient(cfg["policy"])
         stack.callback(client.close)
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         stack.callback(ctrl.freeze)
         pending = None
-        active = armed = False
-        prev_y = True
+
+        def reset_for_preview():
+            if args.execute:
+                print("Resetting both arms before preview.", flush=True)
+                move_to_reset(ctrl.backend, ctrl.kin, cfg, 5.0, joint_limits(cfg))
+
+        reset_for_preview()
+        active = False
+        mapper = None
         last_flag = False
+        preview_ready = False
+        warming = True
+        rtc = args.rtc
+        delay = 1
+        plan_deadline = 0.0
         seq = 0
-        print("Release both Grips and press Y with live XR to arm. Hold Grip to take over. Ctrl+C exits.",flush=True)
+        last_target = None
+        print("Preview only. B+Y starts/saves, A+X discards. Y/B take left/right, X/A release.", flush=True)
         while True:
             tick = time.monotonic()
             xr = xr_source.get_tele_data()
-            live = motion_input_is_live(xr.motion_data_ready,xr.motion_data_timestamp,.3)
-            held = (bool(xr.left_ctrl_squeeze),bool(xr.right_ctrl_squeeze))
-            y = bool(xr.left_ctrl_bButton)
-            start = live and y and not prev_y and not any(held)
-            prev_y = y if live else True
-            if not live or (not armed and not start):
-                if armed:
-                    ctrl.freeze()
-                    arb.invalidate()
-                    arb.held = (False,False)
-                    if active:
-                        finish_segment(recorder)
-                        recorder = None
-                        active = False
-                armed = False
-                time.sleep(period)
+            live = motion_input_is_live(xr.motion_data_ready, xr.motion_data_timestamp, .3)
+            # Require neutral buttons after startup or tracking loss.
+            buttons = ControllerButtons.from_tele_data(xr)
+            commands = None
+            if not live:
+                mapper = None
+            elif mapper is None:
+                if not (buttons.x or buttons.y or buttons.a or buttons.b):
+                    mapper = ControllerControlMapper()
+            else:
+                commands = mapper.update(buttons)
+            toggle = commands is not None and commands.record_toggle_requested
+            discard = commands is not None and commands.quit_requested
+            if active and (not live or toggle or discard):
+                ctrl.freeze()
+                arb.invalidate()
+                arb.held = (False, False)
+                active = False
+                finish_episode(discard=bool(discard))
+                mapper = None
+                preview_ready = False
+                if live:
+                    reset_for_preview()
+                else:
+                    print("XR lost. Episode interrupted, holding without reset.", flush=True)
+                print("Preview only. B+Y starts a new episode.", flush=True)
                 continue
-            armed = True
+            if toggle and not preview_ready:
+                print("Waiting for a fresh preview. Press B+Y again when ready.", flush=True)
+                continue
+            if toggle:
+                # Never execute a prediction made during preview.
+                arb.invalidate()
+                active = True
+                last_target = None
+                print("Rollout started.", flush=True)
+            held = list(arb.held)
+            if active and commands:
+                for key in commands.arm_commands:
+                    held[0 if key in ("x", "y") else 1] = key in ("y", "b")
+            held = tuple(held)
             state, poses = ctrl.snapshot()
             frames = cam.snapshot()
             ns = time.monotonic_ns()
@@ -190,42 +271,78 @@ def run(args):
             edge = arb.transition(held,xr,state,poses)
             if edge:
                 ctrl.freeze()
+                last_target = None
             human = any(held)
-            if active and not human:
-                finish_segment(recorder)
-                recorder = None
-                active = False
             feedback = joint_state_vector(state)
             images = {cfg["policy"]["image_keys"][k]: v["image"] for k,v in frames.items()}
             expires = min(state["received_monotonic_s"],*(v["received_monotonic_s"] for v in frames.values())) + cfg["policy"]["max_observation_age_s"]
-            if pending and pending.done():
-                if epoch == arb.epoch and not human and time.monotonic() < deadline:
-                    arb.chunk.extend(pending.result()[:args.max_execute])
+            now = time.monotonic()
+            if arb.chunk and now >= plan_deadline:
+                ctrl.freeze()
+                arb.invalidate()
+                last_target = None
+            if warming and pending is not None and pending.done():
+                pending.result()
                 pending = None
+                warming = False
+            if pending and pending.done():
+                if epoch == arb.epoch and not human:
+                    chunk = pending.result()[:args.max_execute]
+                    if rtc:
+                        delay = max(1, math.ceil((now - requested) / period))
+                    if active and now < deadline:
+                        # Skip time already covered by the old plan during inference.
+                        offset = max(overlap - len(arb.chunk), int((now-requested)/period)) if overlap else 0
+                        if offset < len(chunk):
+                            arb.chunk.clear()
+                            arb.chunk.extend(chunk[offset:])
+                            plan_deadline = deadline
+                    elif not active and not preview_ready and now < deadline:
+                        print("TTRTC preview received." if rtc else "Policy preview received.", flush=True)
+                        preview_ready = True
+                pending = None
+
+            row = None
             if human:
-                if not active and args.execute:
-                    recorder = shared_writer or new_writer()
-                    active = recorder.create_episode(start_ns=ns)
-                    if not active:
-                        raise RuntimeError("Unable to open correction episode")
-                row = arb.correction(xr,state["q14"],ctrl.kin,limits,edge)
-                expires = min(expires,xr.motion_data_timestamp+.3)
-            elif arb.chunk and time.monotonic() < deadline:
-                row = arb.chunk.popleft()
-                expires = min(expires,deadline)
+                row = arb.correction(xr, state["q14"], ctrl.kin, limits, edge)
+                expires = min(expires, xr.motion_data_timestamp + .3)
             else:
-                arb.chunk.clear()
-                if pending is None:
+                if pending is None and (not arb.chunk or (rtc and len(arb.chunk) <= args.rtc_prefix_len)):
                     seq += 1
-                    obs = {**images,"observation/state":np.r_[np.float32(flag),feedback] if scanner else feedback,
+                    obs = {**images, "observation/state":np.r_[np.float32(flag),feedback] if scanner else feedback,
                            "prompt":args.prompt,"_unitree":{"sequence":seq,"scan_success":flag}}
-                    epoch,deadline = arb.epoch,expires
-                    pending = pool.submit(predict,client,obs,len(obs["observation/state"]))
-                time.sleep(period)
-                continue
-            ctrl.apply(None,expires,joint_positions=np.r_[row[:7],row[8:15]],
-                       gripper_positions=row[[7,15]],wait_for_arrival=False)
-            if human and active:
+                    overlap = len(arb.chunk)
+                    if overlap:
+                        prefix = np.asarray(arb.chunk, dtype=np.float32)
+                        prefix[:, [7, 15]] = np.clip(prefix[:, [7, 15]], *limits)
+                        obs["rtc_prefix"] = prefix
+                        obs["rtc_delay"] = min(delay, overlap)
+                    epoch, deadline = arb.epoch, expires
+                    requested = time.monotonic()
+                    if warming:
+                        print("Warming up policy. No actions will be executed.", flush=True)
+                        pending = pool.submit(warmup_policy, client, obs, rtc, args.rtc_prefix_len,
+                                              args.warmup_timeout_s)
+                        seq += int(rtc)
+                    else:
+                        pending = pool.submit(predict, client, obs, len(obs["observation/state"]), rtc)
+                if arb.chunk:
+                    row = arb.chunk.popleft().copy()
+                    row[[7, 15]] = np.clip(row[[7, 15]], *limits)
+                    expires = min(expires, plan_deadline)
+            if active and args.execute and recorder is None:
+                recorder = shared_writer or new_writer()
+                if not recorder.create_episode(start_ns=ns):
+                    raise RuntimeError("Unable to open rollout episode")
+            source = "hold"
+            if active and row is not None:
+                ctrl.apply(None, expires, joint_positions=np.r_[row[:7],row[8:15]],
+                           gripper_positions=row[[7,15]], wait_for_arrival=False)
+                last_target = row
+                source = "human" if human else "policy"
+            if recorder is not None:
+                # Keep the time axis continuous across inference waits.
+                row = feedback if last_target is None else last_target
                 rgb = (images["observation/images/high"],frames["head"]["head_views"]["right"],
                        images["observation/images/left_wrist"],images["observation/images/right_wrist"])
                 recorder.add_item({k:im[:,:,::-1].copy() for k,im in zip(CAMERAS,rgb)},
@@ -235,7 +352,8 @@ def run(args):
                                   quality={"cameras": {
                                       src: {"received_monotonic_ns":round(frames[key]["received_monotonic_s"]*1e9)}
                                       for src,key in zip(CAMERAS, ("head","head",left_stream,right_stream))}},
-                                  operator={"action_source":"human","left_clutch":held[0],"right_clutch":held[1]})
+                                  operator={"action_source":source, "action_source_id":SOURCE_ID[source],
+                                            "left_clutch":held[0],"right_clutch":held[1]})
             time.sleep(max(0,period-(time.monotonic()-tick)))
 
 
@@ -246,12 +364,20 @@ def main():
     p.add_argument("--task-dir",type=Path,default=Path.home()/"g1d_dataset/dagger")
     p.add_argument("--hz",type=int,default=30)
     p.add_argument("--max-execute",type=int,default=20)
+    p.add_argument("--warmup-timeout-s", type=float, default=120.0,
+                   help="reply timeout per startup warmup request only (seconds)")
+    p.add_argument("--rtc", action="store_true", help="require a TTRTC server and overlap replanning")
+    p.add_argument("--rtc-prefix-len", type=int, default=8, help="replan with this many actions remaining")
     p.add_argument("--barcode-scanner",action="store_true")
-    p.add_argument("--execute",action="store_true",help="enable hardware actions and record executed corrections")
+    p.add_argument("--execute",action="store_true",help="reset arms at startup, then enable B+Y execution and full recording")
     p.add_argument("--record-format", choices=("raw","lerobot_v3"), default="raw")
     args = p.parse_args()
     if not 0 < args.hz <= 250 or not 0 < args.max_execute <= 64 or not args.prompt.strip():
         p.error("Invalid frequency, action count or empty prompt")
+    if not math.isfinite(args.warmup_timeout_s) or args.warmup_timeout_s <= 0:
+        p.error("--warmup-timeout-s must be finite and positive")
+    if args.rtc and not 1 <= args.rtc_prefix_len <= min(10, args.max_execute - 1):
+        p.error("TTRTC requires 1 <= prefix length <= 10 and prefix length < max-execute")
     try:
         run(args)
     except KeyboardInterrupt:
