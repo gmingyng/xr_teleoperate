@@ -240,3 +240,23 @@ def camera_quality_record(tele_image: Any, sample_monotonic_ns: int) -> dict:
         "fps": _number(getattr(tele_image, "fps", 0.0)) if tele_image is not None else 0.0,
         "jpg_bytes": len(jpg) if jpg is not None else 0,
     }
+
+
+def g1d_recording_fields():
+    """Names and physical units shared by G1-D recordings."""
+    return {
+        "joint_names": {
+            "left_arm": [G1D_BODY_JOINT_NAMES[i] for i in LEFT_ARM_INDICES],
+            "left_ee": [G1D_BODY_JOINT_NAMES[i] for i in LEFT_EE_INDICES],
+            "right_arm": [G1D_BODY_JOINT_NAMES[i] for i in RIGHT_ARM_INDICES],
+            "right_ee": [G1D_BODY_JOINT_NAMES[i] for i in RIGHT_EE_INDICES],
+            "body": G1D_BODY_JOINT_NAMES,
+        },
+        "units": {
+            "qpos": "rad",
+            "qvel": "rad/s",
+            "qacc": "rad/s^2",
+            "torque": "N*m",
+            "time": "s",
+        },
+    }

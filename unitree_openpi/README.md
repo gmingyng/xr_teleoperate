@@ -122,10 +122,33 @@ python -m teleop.teleop_dagger --url ws://192.168.66.200:8000 --prompt "pick and
 不带 `--execute` 只读观测、推理和模拟切换，不回零、不下发动作、不写数据。加上 `--execute` 后启动即执行双臂回零，随后持续推理但不执行策略。启动和每次回零后先松开所有面键。
 
 - B+Y 开始整段录制并从新观测请求动作。再次 B+Y 保存，A+X 丢弃，两者都会回零并返回预览。
-- 单键松开时生效。Y / B 接管左 / 右臂，X / A 释放左 / 右臂。人工期间另一侧保持，全部释放后重新推理。Trigger 相对控制夹爪，Grip 不切换录制。
+- 单键松开时生效。Y / B 接管左 / 右臂，X / A 释放左 / 右臂。人工期间另一侧保持，全部释放后重新推理。人工接管侧按住 Trigger 闭合，松开全开，Grip 不锁定。接管时已松开 Trigger 会立即请求张开。
 - XR 失联会冻结并提交中断片段，不自动回零。Ctrl+C 退出并提交活动片段。训练前检查中断片段。
 - v3 请使用新目录。action_source_id 为 0 时等待推理（记录上一目标或切换时反馈），1 为策略，2 为人工。clutch 对应左、右人工控制标记。训练专家动作时按来源和侧别筛选。
 
 #### TTRTC (bag_obj_v1)
 
 Start examples.g1d.main with --config pi05_g1d_full_ttrtc --checkpoint PATH --rtc. Add --rtc --rtc-prefix-len 8 --max-execute 20 to teleop.teleop_dagger. Verify preview without --execute first. Preview and the first request after takeover use no prefix. Overlapping requests send rtc_prefix and rtc_delay.
+
+### DAgger controller parity
+
+Human takeover uses the same G1_29 FK, IK, wrist anchors, arm filter, and Dex1 target shaping as controller recording. With --execute, the main recorder's G1_29_Arm_Internal_Dex1_Controller owns LowState and LowCmd. Its single 250 Hz loop handles both policy and human commands, using G1_29 gravity compensation and one Dex1 filter. Grip actions in recordings are the latest published motor commands. Only the 14 arm and two internal Dex1 slots are enabled. The policy's extra slew, freshness and tracking checks, controller lease and reset trajectory still apply. Without --execute only the observation subscriber runs. Only tracked sides accept trigger input. Release the final side to resume inference.
+
+Use a fresh task directory for native-resolution recording. Policy input stays 224 x 224. Raw accepts --task-desc and --task-steps. Raw camera_mapping_verified preserves the configured physical wrist order when converting with this repository's data_processing/convert_raw_to_lerobot_v3.py. Older unmarked files still follow legacy wrist conversion. Check older DAgger files before mixing datasets. Do not repeat a legacy wrist swap on corrected datasets. Run python -m unittest teleop.test_dagger teleop.test_capture_dds in tv for offline checks.
+
+### Internal Dex1 joint control
+
+The G1-D joint inference client, internal Dex1 recorder and DAgger recorder
+share `unitree_openpi/config/g1d.json`. Restart the entry point after edits.
+
+- `gains.gripper_kp` and `gains.gripper_kd` set the two motor gains. Keep left and right symmetric.
+- `policy.gripper_command_limits` bounds absolute motor targets in radians.
+  The 16-D joint policy uses indices 7 and 15. The normalized EEF endpoints
+  (open_q2 and closed_q2) do not scale those joint actions.
+- `dex1.feedback_step_rad` bounds target lead over measured position.
+  The weights in `dex1.filter_weights` run from newest to oldest.
+  The final step is capped at `dex1.speed_rad_s` times the nominal DDS period.
+  Missed ticks never cause a larger catch-up step.
+- `dex1.tracking_tolerance_rad` controls the supervised inference and DAgger
+  tracking fault. Null allows sustained contact. The recorder does not run
+  that fault check. Arm protection and acquisition checks are independent.

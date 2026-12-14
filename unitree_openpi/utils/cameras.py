@@ -31,7 +31,8 @@ def prepare_rgb(bgr, name, settings):
 
 
 class CameraCapture:
-    def __init__(self, settings, *, head_views=()):
+    def __init__(self, settings, *, head_views=(), retain_bgr=False):
+        self.retain_bgr = retain_bgr
         self.settings = settings
         self.head_views = {view: dict(settings, head_view=view) for view in head_views}
         self._lock = threading.Lock()
@@ -87,7 +88,7 @@ class CameraCapture:
                         if bgr is None:
                             raise ValueError("invalid JPEG")
                         rgb = prepare_rgb(bgr, name, self.settings)
-                        extra = {}
+                        extra = {"bgr": bgr} if self.retain_bgr else {}
                         if name == "head" and self.head_views:
                             extra["head_views"] = {
                                 view: prepare_rgb(bgr, name, settings)

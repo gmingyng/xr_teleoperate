@@ -11,7 +11,6 @@ import time
 import argparse
 from multiprocessing import Value, Array, Lock
 from copy import deepcopy
-from queue import SimpleQueue
 import threading
 import numpy as np
 import pinocchio as pin
@@ -26,6 +25,8 @@ sys.path.append(parent_dir)
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize # dds 
 from teleop.televuer.tv_wrapper import TeleVuerWrapper
 from teleop.robot_control.robot_arm import DataBuffer, G1_29_ArmController, G1_29_Arm_Internal_Dex1_Controller
+from teleop.robot_control.controller_tracking import solve_controller_arms
+from teleop.robot_control.dex1_targets import trigger_target
 from teleop.robot_control.robot_arm_ik import G1_29_ArmIK
 from teleop.robot_control.robot_hand_unitree import Dex3_1_Controller, Dex1_1_Gripper_Controller
 from teleop.robot_control.robot_hand_inspire import Inspire_Controller_DFX, Inspire_Controller_FTP, Inspire_Controller_DFX_ctrl, Inspire_Controller_FTP_ctrl
@@ -41,13 +42,14 @@ from teleop.utils.robot_config import (
 from teleop.utils.output_gate import motion_input_is_live, set_shared_flag, shared_flag_is_set
 from teleop.utils.controller_controls import ControllerButtons, ControllerControlMapper
 from teleop._record_with_reset import hold_reset_until_enter
+from teleop.utils.recording_voice import RecordingVoice
 from teleop.utils.recording_schema import (
-    G1D_BODY_JOINT_NAMES,
     LEFT_ARM_INDICES,
     LEFT_EE_INDICES,
     RIGHT_ARM_INDICES,
     RIGHT_EE_INDICES,
     build_operator_record,
+    g1d_recording_fields,
     camera_quality_record,
     lowcmd_to_record,
     lowstate_to_record,
@@ -64,14 +66,6 @@ from sshkeyboard import listen_keyboard, stop_listening
 # for simulation
 from unitree_sdk2py.core.channel import ChannelPublisher
 from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
-
-
-def tracked_wrist_target(hand, reference):
-    initial_hand, initial_tool, _ = reference
-    target = initial_tool.copy()
-    target[:3, 3] += hand[:3, 3] - initial_hand[:3, 3]
-    target[:3, :3] = hand[:3, :3] @ initial_hand[:3, :3].T @ initial_tool[:3, :3]
-    return target
 
 
 def publish_reset_category(category: int, publisher): # Scene Reset signal
@@ -96,51 +90,6 @@ def beep_scan():
         logger_mp.warning(f"Scan beep failed: {exc}")
 
 
-class RecordingVoice:
-    def __init__(self):
-        self.voice_queue = SimpleQueue()
-        self.thread = threading.Thread(target=self._play_prompts, name="recording-voice", daemon=True)
-        self.thread.start()
-
-    def started(self):
-        self.voice_queue.put("开始录制")
-
-    def begin_saving(self):
-        self.voice_queue.put("开始保存")
-
-    def saved(self):
-        self.voice_queue.put("已保存")
-
-    def saving(self):
-        self.voice_queue.put("正在保存")
-
-    def close(self):
-        self.voice_queue.put(None)
-        self.thread.join(timeout=5.0)
-
-    def _play_prompts(self):
-        client = None
-        while True:
-            message = self.voice_queue.get()
-            if message is None:
-                return
-            try:
-                if client is None:
-                    from unitree_sdk2py.g1.audio.g1_audio_client import AudioClient
-                    client = AudioClient()
-                    client.SetTimeout(2.0)
-                    client.Init()
-                    code = client.SetVolume(60)
-                    if code != 0:
-                        raise RuntimeError(f"SetVolume returned {code}")
-                code = client.TtsMaker(message, 0)
-                if code != 0:
-                    raise RuntimeError(f"TtsMaker returned {code}")
-            except Exception as exc:
-                logger_mp.warning(f"Recording voice prompt failed: {exc}")
-                client = None
-
-
 def dex1_target_source(trigger_inputs, squeeze_inputs, ready, *, step, limits):
     """Adapt XR pinch or dual-trigger input to absolute Dex1 motor targets."""
     def read(values):
@@ -152,7 +101,7 @@ def dex1_target_source(trigger_inputs, squeeze_inputs, ready, *, step, limits):
         if not shared_flag_is_set(ready):
             return measured.copy()
         if squeeze is None:
-            return np.interp(trigger, (5.0, 7.0), limits)
+            return trigger_target(trigger, limits)
         closing = (trigger < 5.0) & (squeeze < 0.5)
         opening = (trigger >= 5.0) & (squeeze >= 0.5)
         requested = np.clip(measured + step * (opening.astype(float) - closing), *limits)
@@ -161,12 +110,12 @@ def dex1_target_source(trigger_inputs, squeeze_inputs, ready, *, step, limits):
     return target
 
 
-def capture_dex1_inputs(controller_type, args, trigger_inputs, squeeze_inputs, ready, *, step=None):
+def capture_dex1_inputs(controller_type, args, trigger_inputs, squeeze_inputs, ready, *, step=None, limits=None):
     if step is None:
         step = controller_type.GRIPPER_STEP_RAD
     return dex1_target_source(
         trigger_inputs, squeeze_inputs if args.dual_trigger_dex1_mode else None, ready,
-        step=step, limits=controller_type.GRIPPER_LIMITS_RAD,
+        step=step, limits=controller_type.GRIPPER_LIMITS_RAD if limits is None else limits,
     )
 
 
@@ -456,13 +405,13 @@ if __name__ == '__main__':
                 dual_gripper_data_lock = Lock()
                 dual_gripper_state_array = Array('d', 2, lock=False)   # current left, right gripper state(2) data.
                 dual_gripper_action_array = Array('d', 2, lock=False)  # current left, right gripper action(2) data.
-                gripper_settings = {}
-                if args.input_mode == "controller":
-                    gripper_settings = dict(gripper_kp=3.0, gripper_step_rad=0.25)
+                from unitree_openpi.robot_ctrl.dex1 import Dex1Limiter
+                from unitree_openpi.utils.config import load_config
+                dex1 = Dex1Limiter(load_config(os.path.join(parent_dir, "unitree_openpi/config/g1d.json")))
                 target = capture_dex1_inputs(
                     G1_29_Arm_Internal_Dex1_Controller, args, (left_gripper_value, right_gripper_value),
                     (left_gripper_squeeze_value, right_gripper_squeeze_value), xr_motion_data_ready,
-                    step=gripper_settings.get("gripper_step_rad"),
+                    step=dex1.step, limits=dex1.limits[:, 0],
                 )
 
                 def capture_command(message):
@@ -474,7 +423,7 @@ if __name__ == '__main__':
                     dual_gripper_state_out=dual_gripper_state_array,
                     dual_gripper_action_out=dual_gripper_action_array,
                     simulation_mode=args.sim, output_enabled_in=output_enabled,
-                    **gripper_settings,
+                    dex1=dex1,
                 )
             else:
                 arm_ctrl = G1_29_ArmController(simulation_mode=args.sim, output_enabled_in=output_enabled)
@@ -610,20 +559,7 @@ if __name__ == '__main__':
         if args.record:
             recording_info = {
                 "schema_version": "1.1.0",
-                "joint_names": {
-                    "left_arm": [G1D_BODY_JOINT_NAMES[i] for i in LEFT_ARM_INDICES],
-                    "left_ee": [G1D_BODY_JOINT_NAMES[i] for i in LEFT_EE_INDICES],
-                    "right_arm": [G1D_BODY_JOINT_NAMES[i] for i in RIGHT_ARM_INDICES],
-                    "right_ee": [G1D_BODY_JOINT_NAMES[i] for i in RIGHT_EE_INDICES],
-                    "body": G1D_BODY_JOINT_NAMES,
-                },
-                "units": {
-                    "qpos": "rad",
-                    "qvel": "rad/s",
-                    "qacc": "rad/s^2",
-                    "torque": "N*m",
-                    "time": "s",
-                },
+                **g1d_recording_fields(),
                 "camera_mapping": {
                     "color_0": "cam_left_high",
                     "color_1": "cam_right_high",
@@ -651,10 +587,7 @@ if __name__ == '__main__':
             writer_hooks = {}
             if not args.sim and args.control_source in ("controller", "both"):
                 recording_voice = RecordingVoice()
-                writer_hooks = dict(on_episode_started=recording_voice.started,
-                                    on_episode_saved=recording_voice.saved)
-                if args.record_format == "lerobot_v3":
-                    writer_hooks["on_episode_saving"] = recording_voice.begin_saving
+                writer_hooks = recording_voice.writer_hooks(include_saving=args.record_format == "lerobot_v3")
             recorder = writer_type(
                 task_dir=os.path.join(args.task_dir, name),
                 task_goal=args.task_goal, task_desc=args.task_desc, task_steps=args.task_steps,
@@ -910,44 +843,13 @@ if __name__ == '__main__':
             time_ik_start = time.time()
             if arm_control_active:
                 hands = (tele_data.left_wrist_pose, tele_data.right_wrist_pose)
-                targets = list(hands)
-                anchored_joints = {}
-                if controller_mapper is not None:
-                    for side, pose in enumerate((left_arm_pose_state, right_arm_pose_state)):
-                        tool = np.eye(4)
-                        tool[:3, 3] = pose[:3]
-                        tool[:3, :3] = pin.rpy.rpyToMatrix(pose[3:])
-                        if arm_modes[side] != "track":
-                            targets[side] = tool
-                            continue
-                        joints = slice(7 * side, 7 * (side + 1))
-                        if wrist_references[side] is None:
-                            measured = current_lr_arm_q[joints].copy()
-                            wrist_references[side] = (hands[side].copy(), tool, measured)
-                            arm_ik.smooth_filter.reset_channels(joints, measured)
-                        reference = wrist_references[side]
-                        targets[side] = tracked_wrist_target(hands[side], reference)
-                        if np.array_equal(hands[side], reference[0]):
-                            anchored_joints[side] = reference[2]
-                sol_q, sol_tauff = arm_ik.solve_ik(*targets, current_lr_arm_q)
-                if controller_mapper is not None and (arm_modes != ["track", "track"] or anchored_joints):
-                    sol_q = sol_q.copy()
-                    for side, mode in enumerate(arm_modes):
-                        joints = slice(side * 7, (side + 1) * 7)
-                        measured = current_lr_arm_q[joints]
-                        if side in anchored_joints:
-                            sol_q[joints] = anchored_joints[side]
-                            arm_ik.smooth_filter.reset_channels(joints, sol_q[joints])
-                        elif mode == "reset":
-                            # Limit the requested offset from feedback to one reset update.
-                            step = args.arm_reset_speed / args.frequency
-                            sol_q[joints] = measured - np.clip(measured, -step, step)
-                        elif mode == "hold":
-                            if hold_targets[side] is None:
-                                hold_targets[side] = measured.copy()
-                            sol_q[joints] = hold_targets[side]
-                    robot = arm_ik.reduced_robot
-                    sol_tauff = pin.computeGeneralizedGravity(robot.model, robot.data, sol_q).copy()
+                if controller_mapper is None:
+                    sol_q, sol_tauff = arm_ik.solve_ik(*hands, current_lr_arm_q)
+                else:
+                    sol_q, sol_tauff = solve_controller_arms(
+                        arm_ik, current_lr_arm_q, (left_arm_pose_state, right_arm_pose_state),
+                        hands, arm_modes, wrist_references, hold_targets,
+                        reset_step=args.arm_reset_speed / args.frequency)
             else:
                 # An episode may start before either arm is taken over.
                 sol_q = current_lr_arm_q.copy()

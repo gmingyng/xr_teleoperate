@@ -48,6 +48,11 @@ class G1DDSBackend:
         self.gains = self.config["gains"]
         self._internal = self.device["gripper_interface"] == "internal"
         self._period = 1.0 / float(self.motion["publish_hz"])
+        self._dex1 = None
+        self._grip_frozen = False
+        if self._internal and config.get("dex1_enabled"):
+            from unitree_openpi.robot_ctrl.dex1 import Dex1Limiter
+            self._dex1 = Dex1Limiter(config)
         self._timeout = float(self.motion["state_timeout_s"])
         self._lock = threading.RLock()
         self._wake = threading.Event()
@@ -136,8 +141,8 @@ class G1DDSBackend:
         names = ("arm",) if self._internal else ("arm", *SIDES)
         return all(now - self._received.get(name, -float("inf")) <= self._timeout for name in names)
 
-    def _snapshot_locked(self):
-        if not self._fresh_locked():
+    def _snapshot_locked(self, now=None):
+        if not self._fresh_locked(now):
             raise RuntimeError("missing or stale DDS state callbacks")
         arm = self._samples["arm"]
         result = {key: arm[key].copy() for key in ("q14", "dq14", "waist_q3", "waist_dq3")}
@@ -380,6 +385,7 @@ class G1DDSBackend:
             self._target_q, self._target_tau = q, tau
             if grip is not None:
                 self._grip_target = grip
+                self._grip_frozen = False
             self._last_command = time.monotonic()
 
     def freeze(self):
@@ -390,6 +396,9 @@ class G1DDSBackend:
                 self._target_tau = self._last_sent_tau.copy()
             if self._last_sent_grip is not None:
                 self._grip_target = self._last_sent_grip.copy()
+                self._grip_frozen = True
+                if self._dex1 is not None:
+                    self._dex1.history = None
 
     def _check_tracking_locked(self, state, now):
         grip_tol = self.motion.get("gripper_tracking_tolerance", self.motion["grip_tolerance"])
@@ -442,7 +451,13 @@ class G1DDSBackend:
                 motor = self._message.motor_cmd[slot]
                 motor.q, motor.dq, motor.tau = float(q[index]), 0.0, float(tau[index])
             grip = self._last_sent_grip.copy()
-            if not self._stopped:
+            if self._stopped:
+                if self._dex1 is not None:
+                    self._dex1.history = None
+            elif self._dex1 is not None:
+                if not self._grip_frozen:
+                    grip = self._dex1.command(self._grip_target, state["grip_q2"], grip, self._period)
+            else:
                 step = self.motion["gripper_speed"] * self._period
                 grip += np.clip(self._grip_target - grip, -step, step)
             if self._internal:
@@ -500,7 +515,8 @@ class G1DDSBackend:
             )
             holding = False
             if publishing and fresh and self._fault is None and published:
-                state = self._snapshot_locked()
+                # Use the same instant as the freshness test above.
+                state = self._snapshot_locked(now)
                 holding = bool(
                     np.max(np.abs(state["q14"] - self._last_sent_q))
                     <= self.motion["tracking_tolerance_rad"]

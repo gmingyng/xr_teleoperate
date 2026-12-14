@@ -9,7 +9,11 @@
     "arm_kp": [80,80,80,80,40,40,40,80,80,80,80,40,40,40],
     "arm_kd": [3,3,3,3,1.5,1.5,1.5,3,3,3,3,1.5,1.5,1.5],
     "waist_kp": [300,300,300], "waist_kd": [3,3,3],
-    "gripper_kp": [3.5,3.5], "gripper_kd": [0.05,0.05]
+    "gripper_kp": [2.5,2.5], "gripper_kd": [0.05,0.05]
+  },
+  "dex1": {
+    "speed_rad_s": 10.0, "feedback_step_rad": 0.25,
+    "filter_weights": [0.5, 0.3, 0.2], "tracking_tolerance_rad": null
   },
   "motion": {
     "publish_hz": 250, "command_hz": 50,

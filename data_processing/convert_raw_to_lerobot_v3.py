@@ -36,6 +36,8 @@ def report(log, message):
 
 def camera_mapping(info):
     mapping = info.get("camera_mapping", DEFAULT_MAPPING)
+    if info.get("camera_mapping_verified") is True:
+        return info["camera_mapping"]
     # Older G1-D recordings used the nominal camera names for crossed wrist feeds.
     if all(mapping.get(key) == LEGACY_MAPPING[key] for key in WRIST_MAPPING):
         return {**mapping, **WRIST_MAPPING}
@@ -144,7 +146,66 @@ def verify_dataset(root, expected_new_lengths):
                 raise ValueError(f"Missing or incomplete {video_key} video for v3 episode {index}")
 
 
-def convert_episodes(raw, staging, log):
+def prepare_dagger_append(root):
+    """Upgrade a staged human demonstration dataset for DAgger sources."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    info_path = root / "meta/info.json"
+    info = json_from(info_path)
+    features = info["features"]
+    if info["codebase_version"] != "v3.0" or features["observation.state"]["shape"] != [16]:
+        raise ValueError("Expected a 16-D v3 demonstration dataset")
+    key = "action_source_id"
+    if key in features:
+        return
+    # The caller explicitly identifies the original dataset as human demos.
+    for path in sorted((root / "data").rglob("*.parquet")):
+        table = pq.read_table(path)
+        if key in table.column_names:
+            raise ValueError("Inconsistent action source schema")
+        metadata = dict(table.schema.metadata or {})
+        if b"huggingface" in metadata:
+            hf = json.loads(metadata[b"huggingface"])
+            hf["info"]["features"][key] = {"dtype": "uint8", "_type": "Value"}
+            metadata[b"huggingface"] = json.dumps(hf).encode()
+        table = table.append_column(key, pa.array([2] * len(table), type=pa.uint8()))
+        pq.write_table(table.replace_schema_metadata(metadata), path, compression="zstd")
+    for path in sorted((root / "meta/episodes").rglob("*.parquet")):
+        table = pq.read_table(path)
+        for name in table.column_names:
+            if not name.startswith("stats/scan_trigger/"):
+                continue
+            stat = name.split("/")[-1]
+            values = table[name].to_pylist() if stat == "count" else [[0 if stat == "std" else 2]] * len(table)
+            table = table.append_column(f"stats/{key}/{stat}", pa.array(values, type=table[name].type))
+        pq.write_table(table, path, compression="zstd")
+    stats_path = root / "meta/stats.json"
+    stats = json_from(stats_path)
+    stats[key] = {k: [info["total_frames"] if k == "count" else 0 if k == "std" else 2]
+                  for k in stats["scan_trigger"]}
+    stats_path.write_text(json.dumps(stats, indent=2) + "\n")
+    features[key] = {"dtype": "uint8", "shape": [1], "names": None}
+    info_path.write_text(json.dumps(info, indent=2) + "\n")
+
+
+def validate_dagger(doc):
+    sources = {"hold": 0, "policy": 1, "human": 2}
+    if doc["info"].get("camera_mapping_verified") is not True:
+        raise ValueError("Explicitly verified DAgger camera mapping required")
+    for row in doc["data"]:
+        op = row["operator"]
+        if sources[op["action_source"]] != op["action_source_id"]:
+            raise ValueError("Invalid DAgger action source")
+        if not all(k in op for k in ("left_clutch", "right_clutch")):
+            raise ValueError("Missing DAgger takeover labels")
+    for obj in [doc, *doc["data"]]:
+        scan = obj.get("_unitree") or {}
+        if any(scan.get(k) for k in ("scan_success", "scan_trigger", "barcode")):
+            raise ValueError("Active scan data cannot be appended in 16-D mode")
+
+
+def convert_episodes(raw, staging, log, *, dagger=False):
     from teleop.utils.v3_writer import V3Writer
 
     paths = sorted((entry for entry in raw.iterdir() if entry.is_dir() and re.fullmatch(r"episode_\d+", entry.name)),
@@ -178,9 +239,11 @@ def convert_episodes(raw, staging, log):
                                      "Use --output-dir to rebuild into a new dataset.")
                 report(log, f"SKIP {path.name}: already converted to episode {entry['episode_index']}")
                 continue
+            if dagger:
+                validate_dagger(doc)
             has_scan = bool(doc.get("_unitree")) or any("_unitree" in row for row in doc["data"])
             existing_scan = has_scan if info is None else info["features"]["observation.state"]["shape"] == [17]
-            if info is not None and (info["fps"] != fps or (has_scan and not existing_scan)):
+            if info is not None and (info["fps"] != fps or (has_scan and not existing_scan and not dagger)):
                 raise ValueError("Raw FPS or scan features do not match the output dataset")
             index = info["total_episodes"] if info is not None else 0
             frames = info["total_frames"] if info is not None else 0
@@ -242,7 +305,7 @@ def publish(staging, output, archive, staged_archive):
             print(f"Could not remove the old dataset copy at {backup_dir}: {exc}", file=sys.stderr)
 
 
-def convert(raw, output=None):
+def convert(raw, output=None, *, dagger=False):
     import fcntl
 
     raw = raw.expanduser().resolve(strict=True)
@@ -281,7 +344,9 @@ def convert(raw, output=None):
                     report(log, f"START {raw} -> {output}")
                     if output.exists() and any(path.name != LOG_NAME for path in output.iterdir()):
                         shutil.copytree(output, staging)
-                    added = convert_episodes(raw, staging, log)
+                    if dagger:
+                        prepare_dagger_append(staging)
+                    added = convert_episodes(raw, staging, log, dagger=dagger)
                     report(log, f"VERIFIED {added} new episodes; packaging {archive.name}")
                 shutil.copyfile(staged_log, staging / LOG_NAME)
                 with tarfile.open(staged_archive, "w:gz", compresslevel=1) as tar:
@@ -300,10 +365,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("raw_dir", type=Path, help="Directory containing episode_*/data.json")
     parser.add_argument("--output-dir", type=Path, help="Output directory (default: sibling ending in _lerobot_v3)")
+    parser.add_argument("--append-dagger", action="store_true",
+                        help="Append verified no-scan DAgger raw to 16-D v3. Label untagged base demos as human.")
     args = parser.parse_args()
+    if args.append_dagger and (not args.output_dir or not (args.output_dir / "meta/info.json").is_file()):
+        parser.error("--append-dagger requires an existing --output-dir")
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     try:
-        convert(args.raw_dir, args.output_dir)
+        convert(args.raw_dir, args.output_dir, dagger=args.append_dagger)
     except Exception as exc:
         parser.exit(1, f"Conversion failed: {exc}\n")
 

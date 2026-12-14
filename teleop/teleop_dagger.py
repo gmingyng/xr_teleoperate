@@ -10,6 +10,11 @@ import time
 import numpy as np
 
 from teleop.utils.controller_controls import ControllerButtons, ControllerControlMapper
+from teleop.robot_control.controller_tracking import solve_controller_arms
+from dataclasses import replace
+from teleop.robot_control.capture_backend import CaptureBackend, CaptureKinematics
+from teleop.utils.recording_voice import RecordingVoice
+from teleop.utils.recording_schema import build_operator_record, g1d_recording_fields
 from teleop.utils.output_gate import motion_input_is_live
 from teleop.utils.barcode import BarcodeReceiver
 from unitree_openpi.policy_protocol import joint_state_vector, parse_joint_actions
@@ -30,54 +35,84 @@ CAMERAS = dict(zip(("color_0","color_1","color_2","color_3"),
                    ("cam_left_high","cam_right_high","cam_left_wrist","cam_right_wrist")))
 
 
+def wrist_pose(matrix):
+    """Remove small XR roundoff only. Reject reflections and tracking corruption."""
+    pose = np.array(matrix, dtype=float, copy=True)
+    if (pose.shape != (4, 4) or not np.isfinite(pose).all()
+            or not np.allclose(pose[3], [0, 0, 0, 1], atol=1e-6, rtol=0)):
+        raise ValueError("invalid XR pose")
+    r = pose[:3, :3]
+    if np.linalg.det(r) <= 0 or np.max(np.abs(r.T @ r - np.eye(3))) > 1e-3:
+        raise ValueError("invalid XR rotation")
+    u, _, vt = np.linalg.svd(r)
+    pose[:3, :3] = u @ vt
+    return pose
+
+
+def prepare_arm_ik():
+    from teleop.robot_control.robot_arm_ik import G1_29_ArmIK
+    from unitree_openpi.robot_ctrl.kinematics import ARM_JOINT_NAMES
+    ik = G1_29_ArmIK()
+    if tuple(ik.reduced_robot.model.names)[1:] != tuple(ARM_JOINT_NAMES):
+        raise ValueError("G1_29 and policy joint orders differ")
+    # Initialize IPOPT before DDS acquisition. Reset the filter on takeover.
+    zero = np.zeros(14)
+    solve_controller_arms(ik, zero, ik.solve_fk(zero), (None, None),
+                          ("hold", "hold"), [None, None], [None, None], raise_on_failure=True)
+    return ik
+
+
+def recording_colors(frames, left_stream, right_stream):
+    head = frames["head"]["bgr"]
+    left, right = np.hsplit(head, 2)
+    views = (left, right, frames[left_stream]["bgr"], frames[right_stream]["bgr"])
+    return {key: np.ascontiguousarray(view) for key, view in zip(CAMERAS, views)}
+
+
 class ActionArbiter:
     def __init__(self):
         self.held = (False, False)
         self.epoch = 0
         self.chunk = deque()
-        self.reference = {}
+        self.references = [None, None]
+        self.holds = [None, None]
+        self.grip_targets = np.zeros(2)
+        self.reanchor = True
 
     def invalidate(self):
         self.epoch += 1
         self.chunk.clear()
 
-    def transition(self, held, xr, state, poses):
-        if held == self.held:
+    def transition(self, held, state):
+        if held == self.held and not (self.reanchor and any(held)):
             return False
         self.invalidate()
+        for j in range(2):
+            if self.reanchor or not any(self.held) or held[j] != self.held[j]:
+                self.references[j] = self.holds[j] = None
+                self.grip_targets[j] = state["grip_q2"][j]
+        self.reanchor = False
         self.held = held
-        self.reference.clear()
-        self.hold_q = state["q14"].copy()
-        self.hold_g = state["grip_q2"].copy()
-        for i, side in enumerate(SIDES):
-            if held[i]:
-                self.reference[side] = (getattr(xr, side+"_wrist_pose").copy(), poses[side].copy(),
-                                        getattr(xr, side+"_ctrl_triggerValue"))
         return True
 
-    def correction(self, xr, seed, kin, limits, first):
-        # A mode edge commands exactly the measured joint angles (no IK branch change).
-        q = self.hold_q.copy()
-        g = self.hold_g.copy()
-        if not first:
-            targets = {}
-            for i, side in enumerate(SIDES):
-                if not self.held[i]:
-                    continue
-                hand0, tool0, trigger0 = self.reference[side]
-                hand = getattr(xr, side+"_wrist_pose")
-                target = tool0.copy()
-                target[:3, 3] += hand[:3, 3] - hand0[:3, 3]
-                target[:3, :3] = hand[:3, :3] @ hand0[:3, :3].T @ tool0[:3, :3]
-                targets[side] = target
-                delta = getattr(xr, side+"_ctrl_triggerValue") - trigger0
-                g[i] += delta * (limits[1,i] - limits[0,i]) / 10
-            solved = kin.solve(targets, seed)
-            for i, held in enumerate(self.held):
-                if held:
-                    q[7*i:7*i+7] = solved[7*i:7*i+7]
-        g = np.clip(g, *limits)
-        return np.r_[q[:7], g[0], q[7:], g[1]]
+    def correction(self, xr, state, ik, limits):
+        q = state["q14"]
+        hands = [wrist_pose(getattr(xr, side + "_wrist_pose")) if active else None
+                 for side, active in zip(SIDES, self.held)]
+        modes = ["track" if active else "hold" for active in self.held]
+        for j, active in enumerate(self.held):
+            if not active:
+                continue
+            # A released trigger commands open even on the first takeover frame.
+            pressed = getattr(xr, SIDES[j] + "_ctrl_trigger")
+            self.grip_targets[j] = limits[0 if pressed else 1, j]
+        solved, _ = solve_controller_arms(
+            ik, q, ik.solve_fk(q), hands, modes, self.references, self.holds, raise_on_failure=True)
+        if not np.isfinite(solved).all():
+            raise ValueError("invalid IK output")
+        # The capture DDS loop filters and clips Dex1 exactly once at 250 Hz.
+        g = np.clip(self.grip_targets, *limits)
+        return np.r_[solved[:7], g[0], solved[7:], g[1]]
 
 
 def parts(row):
@@ -133,6 +168,17 @@ def warmup_policy(client, obs, rtc, prefix_len, timeout):
         print(f"TTRTC prefix warmup: {time.monotonic()-started:.2f}s", flush=True)
 
 
+def capture_backend(cfg):
+    return CaptureBackend(cfg)
+
+
+def open_grippers_for_startup(ctrl, limits):
+    state, _ = ctrl.snapshot()
+    grip = np.array(limits[1], dtype=float, copy=True)
+    q = state["q14"]
+    ctrl.backend.command(q, ctrl.kin.gravity(q), grip)
+
+
 def run(args):
     from teleop.televuer.tv_wrapper import TeleVuerWrapper
     from teleop.utils.episode_writer import EpisodeWriter
@@ -147,10 +193,14 @@ def run(args):
     with ExitStack() as stack:
         if args.execute:
             stack.enter_context(ControllerLease(cfg["device"]["controller_lock"]))
-        ctrl = EEFController(cfg,G1DDSBackend(cfg),G1DKinematics(cfg),execute=args.execute,control_waist=False)
+        arm_ik = prepare_arm_ik()
+        # Observation-only mode must never construct a LowCmd publisher.
+        backend = capture_backend(cfg) if args.execute else G1DDSBackend(cfg)
+        kin = CaptureKinematics(cfg, arm_ik) if args.execute else G1DKinematics(cfg)
+        ctrl = EEFController(cfg, backend, kin, execute=args.execute, control_waist=False)
         stack.callback(ctrl.close)
         ctrl.connect()
-        cam = CameraCapture(cfg["cameras"], head_views=("right",))
+        cam = CameraCapture(cfg["cameras"], retain_bgr=args.execute)
         stack.callback(cam.close)
         cam.start()
         xr_source = TeleVuerWrapper(False, display_mode="pass-through",arm_reference_mode="head_yaw")
@@ -159,10 +209,22 @@ def run(args):
         if scanner:
             stack.callback(scanner.close)
             scanner.begin(time.monotonic_ns())
-        def new_writer():
+
+        writer_hooks = {}
+        if args.execute:
+            voice = RecordingVoice()
+            # ExitStack closes both writers before draining the prompt queue.
+            stack.callback(voice.close)
+            writer_hooks = voice.writer_hooks(include_saving=args.record_format == "lerobot_v3")
+
+        def new_writer(frames):
             return EpisodeWriter(str(args.task_dir), task_goal=args.prompt, frequency=args.hz,
-                                 image_size=cfg["cameras"]["image_size"], rerun_log=False,
-                                 extra_info={"camera_mapping": CAMERAS})
+                                 image_size=[frames["head"]["bgr"].shape[1] // 2, frames["head"]["bgr"].shape[0]],
+                                 task_desc=args.task_desc, task_steps=args.task_steps, rerun_log=False,
+                                 extra_info={**g1d_recording_fields(), "camera_mapping": CAMERAS,
+                                             "camera_mapping_verified": True,
+                                             "camera_streams": cfg["cameras"]["streams"],
+                                             "action_sources": SOURCE_ID}, **writer_hooks)
 
         shared_writer = None
         if args.record_format == "lerobot_v3" and args.execute:
@@ -170,11 +232,17 @@ def run(args):
             import json
             root = Path(str(args.task_dir) + "_lerobot_v3")
             info = root / "meta/info.json"
-            if info.exists() and "action_source_id" not in json.loads(info.read_text())["features"]:
-                raise ValueError("Choose a new --task-dir for full episodes with action_source_id")
+            if info.exists():
+                features = json.loads(info.read_text())["features"]
+                views = recording_colors(cam.snapshot(), left_stream, right_stream)
+                if "action_source_id" not in features or any(
+                    features.get("observation.images." + CAMERAS[key], {}).get("shape") != list(view.shape)
+                    for key, view in views.items()
+                ):
+                    raise ValueError("Choose a new --task-dir for native images and action_source_id")
             shared_writer = V3Writer(str(root), task_goal=args.prompt,
                                      frequency=args.hz, extra_info={"camera_mapping": CAMERAS},
-                                     include_scan=bool(scanner))
+                                     include_scan=bool(scanner), **writer_hooks)
             stack.callback(shared_writer.close)
 
         recorder = None
@@ -204,11 +272,15 @@ def run(args):
                 print("Resetting both arms before preview.", flush=True)
                 move_to_reset(ctrl.backend, ctrl.kin, cfg, 5.0, joint_limits(cfg))
 
+        if args.execute:
+            print("Opening both grippers during startup reset.", flush=True)
+            open_grippers_for_startup(ctrl, limits)
         reset_for_preview()
         active = False
         mapper = None
         last_flag = False
         preview_ready = False
+        last_ik_warning = -math.inf
         warming = True
         rtc = args.rtc
         delay = 1
@@ -229,7 +301,8 @@ def run(args):
                 if not (buttons.x or buttons.y or buttons.a or buttons.b):
                     mapper = ControllerControlMapper()
             else:
-                commands = mapper.update(buttons)
+                # Keep raw Grip events in XR telemetry without toggling the recorder locks.
+                commands = mapper.update(replace(buttons, left_grip=False, right_grip=False))
             toggle = commands is not None and commands.record_toggle_requested
             discard = commands is not None and commands.quit_requested
             if active and (not live or toggle or discard):
@@ -246,6 +319,10 @@ def run(args):
                     print("XR lost. Episode interrupted, holding without reset.", flush=True)
                 print("Preview only. B+Y starts a new episode.", flush=True)
                 continue
+            if toggle and shared_writer is not None and shared_writer.is_saving():
+                voice.saving()
+                print("Previous episode still saving. Press B+Y again after save.", flush=True)
+                continue
             if toggle and not preview_ready:
                 print("Waiting for a fresh preview. Press B+Y again when ready.", flush=True)
                 continue
@@ -260,7 +337,7 @@ def run(args):
                 for key in commands.arm_commands:
                     held[0 if key in ("x", "y") else 1] = key in ("y", "b")
             held = tuple(held)
-            state, poses = ctrl.snapshot()
+            state, _ = ctrl.snapshot()
             frames = cam.snapshot()
             ns = time.monotonic_ns()
             meta = scanner.frame(ns) if scanner else {"scan_success":False,"scan_trigger":False,"barcode":None}
@@ -268,11 +345,26 @@ def run(args):
             if flag != last_flag:
                 arb.invalidate()
                 last_flag = flag
-            edge = arb.transition(held,xr,state,poses)
-            if edge:
-                ctrl.freeze()
-                last_target = None
             human = any(held)
+            correction = None
+            try:
+                edge = arb.transition(held, state)
+                if edge:
+                    ctrl.freeze()
+                    last_target = None
+                if human:
+                    correction = arb.correction(xr, state, arm_ik, limits)
+                    if time.monotonic() >= xr.motion_data_timestamp + .3:
+                        raise ValueError("XR sample expired during IK")
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                # Keep human ownership. Re-anchor on the next valid sample.
+                ctrl.freeze()
+                arb.invalidate()
+                arb.reanchor = True
+                correction = last_target = None
+                if tick - last_ik_warning >= 1.0:
+                    print(f"Human control held, re-anchoring: {exc}", flush=True)
+                    last_ik_warning = tick
             feedback = joint_state_vector(state)
             images = {cfg["policy"]["image_keys"][k]: v["image"] for k,v in frames.items()}
             expires = min(state["received_monotonic_s"],*(v["received_monotonic_s"] for v in frames.values())) + cfg["policy"]["max_observation_age_s"]
@@ -304,7 +396,7 @@ def run(args):
 
             row = None
             if human:
-                row = arb.correction(xr, state["q14"], ctrl.kin, limits, edge)
+                row = correction
                 expires = min(expires, xr.motion_data_timestamp + .3)
             else:
                 if pending is None and (not arb.chunk or (rtc and len(arb.chunk) <= args.rtc_prefix_len)):
@@ -331,7 +423,7 @@ def run(args):
                     row[[7, 15]] = np.clip(row[[7, 15]], *limits)
                     expires = min(expires, plan_deadline)
             if active and args.execute and recorder is None:
-                recorder = shared_writer or new_writer()
+                recorder = shared_writer or new_writer(frames)
                 if not recorder.create_episode(start_ns=ns):
                     raise RuntimeError("Unable to open rollout episode")
             source = "hold"
@@ -342,17 +434,18 @@ def run(args):
                 source = "human" if human else "policy"
             if recorder is not None:
                 # Keep the time axis continuous across inference waits.
-                row = feedback if last_target is None else last_target
-                rgb = (images["observation/images/high"],frames["head"]["head_views"]["right"],
-                       images["observation/images/left_wrist"],images["observation/images/right_wrist"])
-                recorder.add_item({k:im[:,:,::-1].copy() for k,im in zip(CAMERAS,rgb)},
+                row = (feedback if last_target is None else last_target).copy()
+                # Like main capture, record the latest published, filtered Dex1 positions.
+                row[[7, 15]] = backend.published_grip()
+                recorder.add_item(recording_colors(frames, left_stream, right_stream),
                                   states=parts(feedback),actions=parts(row),unitree=meta,
                                   timestamps={"monotonic_ns":ns,"episode_s":recorder.get_episode_elapsed_s(ns),
                                               "state_received_ns":round(state["received_monotonic_s"]*1e9)},
                                   quality={"cameras": {
                                       src: {"received_monotonic_ns":round(frames[key]["received_monotonic_s"]*1e9)}
                                       for src,key in zip(CAMERAS, ("head","head",left_stream,right_stream))}},
-                                  operator={"action_source":source, "action_source_id":SOURCE_ID[source],
+                                  operator={**build_operator_record(xr, commands, live),
+                                            "action_source":source, "action_source_id":SOURCE_ID[source],
                                             "left_clutch":held[0],"right_clutch":held[1]})
             time.sleep(max(0,period-(time.monotonic()-tick)))
 
@@ -361,6 +454,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url",required=True)
     p.add_argument("--prompt",required=True)
+    p.add_argument("--task-desc")
+    p.add_argument("--task-steps")
     p.add_argument("--task-dir",type=Path,default=Path.home()/"g1d_dataset/dagger")
     p.add_argument("--hz",type=int,default=30)
     p.add_argument("--max-execute",type=int,default=20)

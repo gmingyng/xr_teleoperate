@@ -10,6 +10,7 @@ from unitree_sdk2py.utils.crc import CRC
 
 import logging_mp
 logger_mp = logging_mp.getLogger(__name__)
+from teleop.robot_control.dex1_targets import grip_command, make_grip_filter
 from teleop.robot_control.dds_utils import wait_for_dds
 from teleop.utils.output_gate import shared_flag_is_set
 
@@ -404,9 +405,13 @@ class G1_29_Arm_Internal_Dex1_Controller:
 
     def __init__(self, *, gripper_target=None, on_command=None, dual_gripper_data_lock=None,
                  dual_gripper_state_out=None, dual_gripper_action_out=None, simulation_mode=False,
-                 output_enabled_in=None, gripper_kp=3.5, gripper_step_rad=GRIPPER_STEP_RAD):
+                 output_enabled_in=None, gripper_kp=3.5, gripper_step_rad=GRIPPER_STEP_RAD,
+                 on_state=None, arms_only=False, start_publisher=True, dex1=None):
         logger_mp.info("Initialize G1_29_Arm_Internal_Dex1_Controller...")
 
+        self.on_state = on_state
+        self.arms_only = arms_only
+        self.publish_thread = None
         self.gripper_target = gripper_target
         self.on_command = on_command
         self.output_enabled_in = output_enabled_in
@@ -433,12 +438,13 @@ class G1_29_Arm_Internal_Dex1_Controller:
         self.kd_low = 3.0
         self.kp_wrist = 40.0
         self.kd_wrist = 1.5
-        self.gripper_kp = gripper_kp
-        self.gripper_step_rad = gripper_step_rad
-        self.gripper_kd = 0.05
+        self.dex1 = dex1
+        self.previous_grip = None
+        self.gripper_kp = dex1.kp if dex1 else gripper_kp
+        self.gripper_step_rad = dex1.step if dex1 else gripper_step_rad
+        self.gripper_kd = dex1.kd if dex1 else 0.05
 
-        from teleop.utils.weighted_moving_filter import WeightedMovingFilter
-        self.smooth_filter = WeightedMovingFilter(np.array([0.5, 0.3, 0.2]), 2)
+        self.smooth_filter = None if dex1 else make_grip_filter()
 
         self.lowcmd_publisher = ChannelPublisher(kTopicLowCommand_Debug, hg_LowCmd)
         self.lowcmd_publisher.Init()
@@ -451,7 +457,11 @@ class G1_29_Arm_Internal_Dex1_Controller:
         self.subscribe_thread.daemon = True
         self.subscribe_thread.start()
 
-        wait_for_dds(lambda: self.lowstate_sub_ready, "G1_29_Arm_Internal_Dex1_Controller")
+        try:
+            wait_for_dds(lambda: self.lowstate_sub_ready, "G1_29_Arm_Internal_Dex1_Controller")
+        except BaseException:
+            self.close()
+            raise
 
         self.crc = CRC()
         self.ctrl_lock = threading.Lock()
@@ -473,7 +483,10 @@ class G1_29_Arm_Internal_Dex1_Controller:
             cmd.q = self.all_motor_q[id]
             cmd.dq = 0.0
             cmd.tau = 0.0
-            if id.value in gripper_indices:
+            if arms_only and id.value not in arm_indices | gripper_indices:
+                cmd.mode = 0
+                cmd.kp = cmd.kd = cmd.q = 0.0
+            elif id.value in gripper_indices:
                 cmd.mode = 1
                 cmd.kp = self.gripper_kp
                 cmd.kd = self.gripper_kd
@@ -505,82 +518,115 @@ class G1_29_Arm_Internal_Dex1_Controller:
         if self.on_command is not None:
             self.on_command(self.msg)
 
-        self.publish_thread = threading.Thread(target=self._ctrl_motor_state)
-        self.publish_thread.daemon = True
-        self.publish_thread.start()
-
+        if start_publisher:
+            self.start_publisher()
         logger_mp.info("Initialize G1_29_Arm_Internal_Dex1_Controller OK!")
+
+    def start_publisher(self, cycle=None):
+        """Start exactly one control loop, optionally with a supervised cycle."""
+        if self.publish_thread is not None or not self.running:
+            raise RuntimeError("Controller already started or closed")
+        self.publish_thread = threading.Thread(
+            target=self._ctrl_motor_state, args=(cycle,), daemon=True)
+        self.publish_thread.start()
+        return self.publish_thread
+
+    def close(self):
+        self.running = False
+        for worker in (self.publish_thread, self.subscribe_thread):
+            if worker is not None and worker.is_alive() and worker is not threading.current_thread():
+                worker.join(timeout=2)
+        self.lowstate_subscriber.Close()
+        self.lowcmd_publisher.Close()
 
     def _subscribe_motor_state(self):
         while self.running:
             msg = self.lowstate_subscriber.Read()
             if msg is not None:
+                if self.on_state is not None:
+                    self.on_state(msg)
                 self.lowstate_buffer.SetData(msg)
                 self.lowstate_sub_ready = True
             time.sleep(0.002)
 
-    def _ctrl_motor_state(self):
+    def _ctrl_motor_state(self, cycle=None):
         while self.running:
             start_time = time.time()
 
             if not shared_flag_is_set(self.output_enabled_in):
+                self.previous_grip = None
                 time.sleep(self.control_dt)
                 continue
-            with self.ctrl_lock:
-                q_target = self.q_target.copy()
-                tauff_target = self.tauff_target.copy()
-            if self.simulation_mode:
-                cliped_q_target = q_target
+            if cycle is None:
+                self.publish_once()
             else:
-                cliped_q_target = self.clip_arm_q_target(q_target, velocity_limit=self.arm_velocity_limit)
-
-            gripper_state = self.get_current_dual_gripper_q()
-            if self.gripper_target is not None:
-                self.gripper_q_target = self.gripper_target(gripper_state, self.gripper_q_target)
-            else:
-                self.gripper_q_target = gripper_state
-            min_gripper_q = gripper_state - self.gripper_step_rad
-            max_gripper_q = gripper_state + self.gripper_step_rad
-            gripper_q_cmd = np.clip(self.gripper_q_target, min_gripper_q, max_gripper_q)
-
-            if self.smooth_filter:
-                self.smooth_filter.add_data(gripper_q_cmd)
-                # Filter history can contain targets outside the current feedback-based limits.
-                gripper_q_cmd = np.clip(self.smooth_filter.filtered_data, min_gripper_q, max_gripper_q)
-
-            for idx, id in enumerate(G1_29_Arm_Waist_Yaw_JointIndex):
-                self.msg.motor_cmd[id].q = cliped_q_target[idx]
-                self.msg.motor_cmd[id].dq = 0.0
-                self.msg.motor_cmd[id].tau = tauff_target[idx]
-
-            for idx, id in enumerate((self.left_index, self.right_index)):
-                self.msg.motor_cmd[id].mode = 1
-                self.msg.motor_cmd[id].q = gripper_q_cmd[idx]
-                self.msg.motor_cmd[id].dq = 0.0
-                self.msg.motor_cmd[id].tau = 0.0
-                self.msg.motor_cmd[id].kp = self.gripper_kp
-                self.msg.motor_cmd[id].kd = self.gripper_kd
-
-            if self.dual_gripper_state_out is not None and self.dual_gripper_action_out is not None:
-                if self.dual_gripper_data_lock is not None:
-                    with self.dual_gripper_data_lock:
-                        self.dual_gripper_state_out[:] = gripper_state
-                        self.dual_gripper_action_out[:] = gripper_q_cmd
-                else:
-                    self.dual_gripper_state_out[:] = gripper_state
-                    self.dual_gripper_action_out[:] = gripper_q_cmd
-
-            self.msg.crc = self.crc.Crc(self.msg)
-            if self.on_command is not None:
-                self.on_command(self.msg)
-            self.lowcmd_publisher.Write(self.msg)
+                cycle()
 
             sleep_time = max(0.0, self.control_dt - (time.time() - start_time))
             time.sleep(sleep_time)
 
+    def publish_once(self, limit_command=None):
+        """Shape one command and publish it after the optional final limits."""
+        with self.ctrl_lock:
+            q_target = self.q_target.copy()
+            tauff_target = self.tauff_target.copy()
+        if self.simulation_mode:
+            cliped_q_target = q_target
+        else:
+            cliped_q_target = self.clip_arm_q_target(q_target, velocity_limit=self.arm_velocity_limit)
+
+        gripper_state = self.get_current_dual_gripper_q()
+        if self.gripper_target is not None:
+            self.gripper_q_target = self.gripper_target(gripper_state, self.gripper_q_target)
+        else:
+            self.gripper_q_target = gripper_state
+        if self.dex1 is not None:
+            gripper_q_cmd = self.dex1.command(
+                self.gripper_q_target, gripper_state, self.previous_grip, self.control_dt)
+        else:
+            gripper_q_cmd = grip_command(
+                self.gripper_q_target, gripper_state, self.gripper_step_rad, self.smooth_filter)
+
+        if limit_command is not None:
+            cliped_q_target, tauff_target, gripper_q_cmd = limit_command(
+                cliped_q_target, tauff_target, gripper_q_cmd)
+        for idx, id in enumerate(G1_29_Arm_Waist_Yaw_JointIndex):
+            if self.arms_only and idx == 14:
+                continue
+            self.msg.motor_cmd[id].q = cliped_q_target[idx]
+            self.msg.motor_cmd[id].dq = 0.0
+            self.msg.motor_cmd[id].tau = tauff_target[idx]
+
+        for idx, id in enumerate((self.left_index, self.right_index)):
+            self.msg.motor_cmd[id].mode = 1
+            self.msg.motor_cmd[id].q = gripper_q_cmd[idx]
+            self.msg.motor_cmd[id].dq = 0.0
+            self.msg.motor_cmd[id].tau = 0.0
+            self.msg.motor_cmd[id].kp = self.gripper_kp
+            self.msg.motor_cmd[id].kd = self.gripper_kd
+
+        if self.dual_gripper_state_out is not None and self.dual_gripper_action_out is not None:
+            if self.dual_gripper_data_lock is not None:
+                with self.dual_gripper_data_lock:
+                    self.dual_gripper_state_out[:] = gripper_state
+                    self.dual_gripper_action_out[:] = gripper_q_cmd
+            else:
+                self.dual_gripper_state_out[:] = gripper_state
+                self.dual_gripper_action_out[:] = gripper_q_cmd
+
+        self.msg.crc = self.crc.Crc(self.msg)
+        if self.on_command is not None:
+            self.on_command(self.msg)
+        result = self.lowcmd_publisher.Write(self.msg)
+        if result is not False:
+            self.previous_grip = gripper_q_cmd.copy()
+        return result
+
     def clip_arm_q_target(self, target_q, velocity_limit):
         current_q = self.get_current_arm_waist_yaw_q()
         delta = target_q - current_q
+        if self.arms_only:
+            delta[14] = 0.0
         motion_scale = np.max(np.abs(delta)) / (velocity_limit * self.control_dt)
         return current_q + delta / max(motion_scale, 1.0)
 

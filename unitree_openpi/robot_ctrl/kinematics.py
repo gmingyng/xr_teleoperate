@@ -19,9 +19,12 @@ ARM_JOINT_NAMES = tuple(
 
 
 class G1DKinematics:
-    def __init__(self, config):
+    def __init__(self, config, *, seed_weight=1e-8):
         import pinocchio as pin
 
+        if not np.isfinite(seed_weight) or seed_weight < 0:
+            raise ValueError("Invalid IK seed weight")
+        self.seed_weight = seed_weight
         self._solvers = {}
         self.pin = pin
         self.settings = config["model"]
@@ -166,7 +169,7 @@ class G1DKinematics:
         seed_param = opti.parameter(len(indices))
         target_params = [opti.parameter(4, 4) for _ in sides]
         opti.minimize(ca.sumsqr(error(values, base_param, *target_params)) +
-                      1e-8 * ca.sumsqr(values - seed_param))
+                      self.seed_weight * ca.sumsqr(values - seed_param))
         opti.subject_to(opti.bounded(self.lower[indices], values, self.upper[indices]))
         opti.solver("ipopt", {"print_time": False},
                     {"print_level": 0, "sb": "yes", "max_iter": 150, "tol": 1e-7})
