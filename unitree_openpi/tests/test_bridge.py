@@ -440,19 +440,12 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(status["step"], 2)
         np.testing.assert_allclose(np.asarray(backend.commands)[:, 3], [.01, .03])
 
-    def test_rtc_skips_oversize_row_and_discards_its_in_flight_prefix(self):
+    def test_rtc_replans_oversize_row_and_discards_its_in_flight_prefix(self):
         settings = config()
         settings["policy"].update(rtc=True, target_hz=10, execute_steps=4, rtc_prefix_len=3)
         settings["motion"]["max_joint_step_rad"] = 0.3
         requests = []
-        valid_tail_sent = threading.Event()
         stop = threading.Event()
-
-        class Backend(MockBackend):
-            def command(self, q, tau, grip_q2=None):
-                super().command(q, tau, grip_q2)
-                if np.isclose(q[3], .03):
-                    valid_tail_sent.set()
 
         def policy(connection):
             metadata = dict(self.JOINT_METADATA["g1d"], rtc=True, action_horizon=4)
@@ -465,13 +458,13 @@ class EndToEnd(unittest.TestCase):
                 if sequence == 1:
                     rows[:, 3] = [.01, .5, .03, .04]
                 elif sequence == 2:
-                    valid_tail_sent.wait(timeout=1)
+                    time.sleep(.02)
                     rows[:, 3] = .1
                 else:
-                    rows[:, 3] = .02
+                    rows[:, 3] = [.17, .02, .02, .02]
                 connection.send(packb({"actions": rows, "observation_id": sequence}))
 
-        backend = Backend(settings)
+        backend = MockBackend(settings)
         ctrl = EEFController(settings, backend, MockKinematics(), execute=True)
         with serve(policy, "127.0.0.1", 0) as server:
             settings["policy"]["url"] = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
@@ -489,11 +482,87 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(completed, 2)
         self.assertEqual(len(requests), 3)
         self.assertIn("rtc_prefix", requests[1])
-        self.assertNotIn("rtc_prefix", requests[2])
+        self.assertEqual(requests[2]["rtc_delay"], 1)
+        np.testing.assert_allclose(requests[2]["rtc_prefix"][:, 3], [.01])
+        self.assertEqual(requests[2]["_unitree"]["last_action"]["step"], 1)
         wrist = np.asarray(backend.commands)[:, 3]
-        np.testing.assert_allclose(wrist[:2], [.01, .03])
-        self.assertTrue(np.any(np.isclose(wrist[2:], .02)))
-        self.assertTrue(np.all(np.isclose(wrist[2:], .02) | np.isclose(wrist[2:], .04)))
+        np.testing.assert_allclose(wrist, [.01, .02, .02, .02])
+
+    def test_rtc_empty_and_multi_step_recovery(self):
+        from unitree_openpi.scripts._inference import rtc_loop
+        for bad in (0, 2):
+            with self.subTest(bad=bad):
+                settings = config()
+                settings["policy"].update(rtc=True, target_hz=10, execute_steps=5, rtc_prefix_len=1)
+                settings["motion"]["max_joint_step_rad"] = .3
+                requests = []
+                backend = MockBackend(settings)
+                ctrl = EEFController(settings, backend, MockKinematics(), execute=True)
+                ctrl.connect()
+                stop = threading.Event()
+                def infer(obs):
+                    requests.append(obs)
+                    rows = np.zeros((5,16), dtype=np.float32)
+                    if len(requests) == 1:
+                        rows[:, 3] = [.01,.02,.03,.04,.05]
+                        rows[:, 7] = 1.0
+                        rows[bad, 3] = .6
+                    else:
+                        rows[:bad, 3] = .18
+                        rows[bad:, 3] = .07
+                    return {"actions": rows}
+                metadata = dict(self.JOINT_METADATA["g1d"], rtc=True, action_horizon=5)
+                client = SimpleNamespace(connect=lambda: {"g1d": metadata}, infer=infer, close=lambda: None)
+                try:
+                    rtc_loop(settings, ctrl, MockCameras(settings["cameras"]), client, "", 2,
+                             stop, execute_policy, None, {})
+                finally:
+                    ctrl.close()
+                self.assertEqual(len(requests), 2)
+                if bad:
+                    self.assertEqual(requests[1]["rtc_delay"], bad)
+                    prefix = requests[1]["rtc_prefix"]
+                    np.testing.assert_allclose(prefix[:, 3], [.01, .02])
+                    np.testing.assert_allclose(prefix[:, 7], .8)
+                    np.testing.assert_allclose(prefix[:, 15], 0)
+                else:
+                    self.assertNotIn("rtc_prefix", requests[1])
+                    self.assertNotIn("rtc_delay", requests[1])
+                np.testing.assert_allclose(np.asarray(backend.commands)[:,3],
+                                           [.01,.02][:bad] + [.07]*(5-bad))
+
+    def test_rtc_fixed_window_and_capped_recovery(self):
+        from unitree_openpi.scripts._inference import rtc_loop
+        settings = config()
+        settings["policy"].update(rtc=True, target_hz=20, execute_steps=20, rtc_prefix_len=8)
+        settings["motion"]["max_joint_step_rad"] = .3
+        requests = []
+        backend = MockBackend(settings)
+        ctrl = EEFController(settings, backend, MockKinematics(), execute=True)
+        ctrl.connect()
+
+        def infer(obs):
+            requests.append(obs)
+            rows = np.zeros((25, 16), dtype=np.float32)
+            if len(requests) == 1:
+                rows[:, 3] = np.arange(25) / 100
+                rows[12, 3] = .9
+            elif len(requests) == 3:
+                rows[:10, 3] = .21
+                rows[10:, 3] = .13
+            return {"actions": rows}
+
+        spec = dict(self.JOINT_METADATA["g1d"], rtc=True, action_horizon=25)
+        client = SimpleNamespace(connect=lambda: {"g1d": spec}, infer=infer, close=lambda: None)
+        try:
+            rtc_loop(settings, ctrl, MockCameras(settings["cameras"]), client, "", 2,
+                     threading.Event(), execute_policy, None, {})
+        finally:
+            ctrl.close()
+        self.assertEqual([r.get("rtc_delay") for r in requests], [None, 8, 10])
+        self.assertEqual(len(requests[1]["rtc_prefix"]), 8)
+        np.testing.assert_allclose(requests[2]["rtc_prefix"][:, 3], np.arange(2, 12)/100)
+        np.testing.assert_allclose(np.asarray(backend.commands)[12:, 3], [.13]*10)
 
     def test_rtc_holds_and_reconnects_after_camera_failure_and_bad_reply(self):
         settings = config()

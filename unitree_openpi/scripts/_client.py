@@ -32,10 +32,10 @@ def launch(argv=None, *, prompt="", control_waist=True, interactive=False):
     parser.add_argument("--barcode-scanner", action="store_true", help="send a latched scan flag to a 17-D joint policy")
     parser.add_argument("--rtc", action="store_true", help="replan asynchronously with an RTC policy")
     parser.add_argument("--rtc-prefix-len", type=int, default=8,
-                        help="send the next RTC request when this many executable actions remain (default: %(default)s)")
+                        help="fixed RTC delay and request threshold, 1 to 10 steps (default: %(default)s)")
     args = parser.parse_args(argv)
-    if args.rtc_prefix_len < 1:
-        parser.error("--rtc-prefix-len must be positive")
+    if not 1 <= args.rtc_prefix_len <= 10:
+        parser.error("--rtc-prefix-len must be between 1 and 10")
     reset_first = getattr(args, "reset_first", False)
     if reset_first is None:
         reset_first = args.execute or args.mock

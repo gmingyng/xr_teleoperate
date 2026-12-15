@@ -43,13 +43,19 @@ def observation(controller, cameras, config, sequence, prompt, *, last_action=No
     return result, earliest
 
 
+def _joint_targets(actions, settings):
+    targets = actions.copy()
+    targets[..., [7, 15]] = np.clip(
+        targets[..., [7, 15]] - 0.2, *settings["gripper_command_limits"])
+    return targets
+
+
 def execute_policy(controller, response, sequence, expires, stop, *, recorder=None):
     config = controller.config
     settings = config["policy"]
     last_action = None
     if settings.get("action_space") == "joint":
-        actions = parse_joint_actions(response, max_steps=settings["max_chunk_steps"]).copy()
-        actions[:, [7, 15]] -= 0.5
+        actions = _joint_targets(parse_joint_actions(response, max_steps=settings["max_chunk_steps"]), settings)
         if not controller.execute:
             if recorder is not None:
                 recorder.target = actions[0].copy()
@@ -97,15 +103,16 @@ def execute_policy(controller, response, sequence, expires, stop, *, recorder=No
 
 def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handle_response, scanner, feedback):
     from concurrent.futures import ThreadPoolExecutor
-    import math
+    from collections import deque
 
     settings = config["policy"]
     period = 1 / settings["target_hz"]
     sequence = completed = 0
     plan = pending = None
     discard_reply = False
-    prefix_valid = False
-    delay = 1
+    accepted = deque(maxlen=10)
+    recovery = None
+    history_len = 0
     worker = ThreadPoolExecutor(max_workers=1)
     try:
         spec = client.connect()["g1d"]
@@ -118,8 +125,8 @@ def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handl
             raise ValueError("Invalid action horizon for RTC")
         chunk_len = min(horizon, settings["execute_steps"])
         prefix_len = settings["rtc_prefix_len"]
-        if prefix_len < 1:
-            raise ValueError("--rtc-prefix-len must be positive")
+        if not 1 <= prefix_len <= 10:
+            raise ValueError("--rtc-prefix-len must be between 1 and 10")
         replan_at = max(0, chunk_len - prefix_len)
         while not stop.is_set():
             now = time.monotonic()
@@ -137,8 +144,11 @@ def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handl
                 actions = parse_joint_actions(reply, max_steps=horizon, dtype=np.float32)
                 if len(actions) != horizon or reply.get("observation_id", sequence) != sequence:
                     raise ValueError("Invalid RTC policy response")
-                offset = max(row - overlap_start, int((now - requested) / period)) if overlapping else 0
-                delay = max(1, math.ceil((now - requested) / period))
+                # A recovery request covers past commands, not future overlap.
+                # Never replay these rows or count time spent frozen as motion.
+                offset = history_len
+                if overlapping:
+                    offset = max(row - overlap_start, int((now - requested) / period))
                 if now >= deadline:
                     controller.freeze()
                     plan = None
@@ -146,8 +156,8 @@ def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handl
                     continue
                 if flag == requested_flag and offset < chunk_len:
                     plan, row, plan_flag, expires = actions[:chunk_len], offset, flag, deadline
-                    origin = requested if overlapping else now
-                    prefix_valid = True
+                    origin = requested if overlapping else now - history_len * period
+                    accepted.clear()
                     plan_sequence = sequence
                     completed += 1
 
@@ -176,11 +186,19 @@ def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handl
                 overlapping = plan is not None and row < chunk_len
                 if overlapping:
                     overlap_start = row
-                guided = overlapping and prefix_valid
-                if guided:
-                    prefix = plan[row:].copy()
+                history_len = 0
+                if recovery is not None:
+                    old_flag, valid_until, history = recovery
+                    recovery = None
+                    if old_flag == flag and requested < valid_until and history:
+                        history_len = len(history)
+                        obs["rtc_prefix"] = np.stack(history)
+                        obs["rtc_delay"] = history_len
+                        log.info("RTC recovery sequence=%d prefix=%d", sequence, history_len)
+                elif overlapping:
+                    prefix = plan[row:row + prefix_len].copy()
                     obs["rtc_prefix"] = prefix
-                    obs["rtc_delay"] = min(delay, len(prefix))
+                    obs["rtc_delay"] = len(prefix)
                 requested_flag = flag
                 pending = worker.submit(client.infer, obs)
 
@@ -192,19 +210,23 @@ def rtc_loop(config, controller, cameras, client, prompt, max_steps, stop, handl
                     try:
                         status = handle_response(controller, {"actions": plan[row:row+1]}, plan_sequence,
                                                  expires, stop)
-                    except (ActionReplanRequired, JointStepLimitError) as exc:
+                    except (ActionReplanRequired, ValueError) as exc:
                         controller.freeze()
-                        # Keep trying later rows, but do not guide with this plan again.
-                        prefix_valid = False
-                        if pending is not None and guided:
-                            discard_reply = True
+                        # Only successful dispatches from this plan. A skipped
+                        # time slot, rejected row or stale tail is never history.
+                        recovery = (plan_flag, expires, list(accepted))
+                        plan = None
+                        discard_reply = pending is not None
                         feedback["last_action"] = {"status": "error", "observation_id": plan_sequence,
                                                    "step": row, "message": str(exc)}
-                        log.warning("RTC skipped observation %d row %d: %s",
-                                    plan_sequence, row, exc)
+                        log.warning("RTC replanning observation %d row %d after %d accepted steps: %s",
+                                    plan_sequence, row, len(accepted), exc)
+                        continue
                     else:
                         if status is not None:
                             feedback["last_action"] = status
+                            if status.get("executed"):
+                                accepted.append(_joint_targets(plan[row], settings))
             row += 1
             stop.wait(max(0, origin + row * period - time.monotonic()))
         return completed
